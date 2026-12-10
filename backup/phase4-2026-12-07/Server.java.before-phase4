@@ -1,0 +1,2916 @@
+package netwatch;
+
+import java.awt.*;
+import java.awt.event.*;
+import java.io.*;
+import java.net.*;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.util.*;
+import java.util.List;
+import java.util.concurrent.*;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import javax.swing.*;
+import javax.swing.border.*;
+import javax.swing.event.*;
+import javax.swing.table.*;
+
+public class Server {
+
+    private static final int TCP_PORT = 5000;
+    private static final int UDP_PORT = 5001;
+
+    // Phase 1 reliability settings. All are based on real network events.
+    private static final int CLIENT_READ_TIMEOUT_MS = 5000;
+    private static final int HEARTBEAT_TIMEOUT_MS = 7000;
+    private static final int MAX_FIELD_LENGTH = 120;
+    private static final int MAX_HEARTBEAT_BYTES = 256;
+
+    // Phase 2 discovery limits. Discovery only runs after explicit authorization.
+    private static final int[] DISCOVERY_PORTS = {22, 80, 443, 445, 5000};
+    private static final int DISCOVERY_CONNECT_TIMEOUT_MS = 220;
+    private static final int DISCOVERY_ICMP_TIMEOUT_MS = 600;
+    private static final int DISCOVERY_THREADS = 12;
+    private static final int MAX_DISCOVERY_HOSTS = 254;
+    private static final DateTimeFormatter FULL_TIME =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+
+    // Phase 3 diagnostic settings.
+    private static final int CONNECTIVITY_TIMEOUT_MS = 1000;
+    private static final int PORT_TIMEOUT_MS = 1500;
+    private static final int WEB_TIMEOUT_MS = 3000;
+    private static final int GATEWAY_TIMEOUT_MS = 1000;
+    private static final int MONITOR_INTERVAL_SECONDS = 10;
+    private static final int REPEATED_FAILURE_LIMIT = 3;
+    private static final int MAX_DIAGNOSTIC_HISTORY = 400;
+
+    private static final AtomicInteger shuttingDown = new AtomicInteger();
+    private static volatile ServerSocket tcpServerSocket;
+    private static volatile DatagramSocket udpServerSocket;
+    private static volatile javax.swing.Timer monitorTimer;
+    private static volatile javax.swing.Timer animationTimer;
+    private static volatile PulseMark headerMark;
+
+    // Phase 2 inventory and discovery UI state.
+    private static JTable inventoryTable;
+    private static DefaultTableModel inventoryModel;
+    private static JTextField inventorySearch;
+    private static JComboBox<String> inventoryStatusFilter;
+    private static JComboBox<String> inventoryTypeFilter;
+
+    private static JTable discoveryTable;
+    private static DefaultTableModel discoveryModel;
+    private static JLabel discoverySummary;
+    private static JProgressBar discoveryProgress;
+    private static JButton discoveryScanButton;
+    private static JButton discoveryCancelButton;
+    private static JCheckBox discoveryAuthorization;
+    private static volatile SwingWorker<Void, DiscoveredDevice> discoveryWorker;
+
+    private static final List<DiscoveredDevice> discoveredDevices =
+            Collections.synchronizedList(new ArrayList<>());
+    private static volatile List<String> detectedGateways = new ArrayList<>();
+    private static volatile Map<String, String> arpCache = new HashMap<>();
+
+    // Phase 3 diagnostic UI state and data.
+    private static DefaultTableModel connectivityModel;
+    private static DefaultTableModel dnsModel;
+    private static DefaultTableModel portModel;
+    private static DefaultTableModel websiteModel;
+    private static DefaultTableModel gatewayModel;
+    private static DefaultTableModel diagnosticHistoryModel;
+
+    private static JTextField connectivityTarget;
+    private static JTextField dnsTarget;
+    private static JTextField portHost;
+    private static JTextField portNumber;
+    private static JTextField websiteUrl;
+    private static JTextField gatewayInput;
+    private static JComboBox<String> dnsMode;
+    private static JComboBox<String> websiteMethod;
+    private static JCheckBox portAuthorized;
+    private static JCheckBox websiteAuthorized;
+    private static JButton gatewayMonitorButton;
+    private static JLabel portLastResult;
+    private static JLabel websiteLastResult;
+    private static JLabel gatewaySummary;
+
+    private static final Queue<DiagnosticResult> diagnosticHistory = new ConcurrentLinkedQueue<>();
+    private static final Map<Integer, MonitoredPort> monitoredPorts = new ConcurrentHashMap<>();
+    private static final Map<Integer, MonitoredWebsite> monitoredWebsites = new ConcurrentHashMap<>();
+    private static final Map<String, GatewayStatus> gatewayStatuses = new ConcurrentHashMap<>();
+    private static final AtomicInteger portCounter = new AtomicInteger();
+    private static final AtomicInteger websiteCounter = new AtomicInteger();
+    private static final ScheduledExecutorService diagnosticExecutor =
+            Executors.newScheduledThreadPool(4);
+    private static volatile ScheduledFuture<?> gatewayMonitorTask;
+
+    // Pastel light theme
+    private static final Color BG = new Color(247, 245, 253);
+    private static final Color SURFACE = Color.WHITE;
+    private static final Color CARD = Color.WHITE;
+    private static final Color CARD_HOVER = new Color(250, 246, 255);
+    private static final Color PURPLE = new Color(151, 112, 210);
+    private static final Color LAVENDER = new Color(190, 164, 231);
+    private static final Color PINK = new Color(231, 151, 185);
+    private static final Color MINT = new Color(116, 194, 165);
+    private static final Color TEXT = new Color(59, 52, 76);
+    private static final Color MUTED = new Color(139, 132, 153);
+    private static final Color GREEN = new Color(57, 166, 124);
+    private static final Color RED = new Color(218, 103, 128);
+    private static final Color AMBER = new Color(210, 153, 66);
+    private static final Color BLUE = new Color(99, 155, 211);
+    private static final Color GRID = new Color(235, 229, 243);
+
+    private static Font regular, medium, bold;
+    private static final Map<Integer, DeviceInfo> devices = new ConcurrentHashMap<>();
+    private static final AtomicInteger deviceCounter = new AtomicInteger();
+    private static final Map<Integer, MonitoredServer> monitoredServers = new ConcurrentHashMap<>();
+    private static final AtomicInteger serverCounter = new AtomicInteger();
+    private static final ScheduledExecutorService availabilityExecutor =
+            Executors.newScheduledThreadPool(5);
+    private static final DateTimeFormatter CLOCK = DateTimeFormatter.ofPattern("HH:mm:ss");
+
+    private static JFrame frame;
+    private static JTable deviceTable, serverTable;
+    private static DefaultTableModel deviceModel, serverModel;
+    private static JTextArea activityLog;
+    private static JTextField searchField;
+    private static JLabel totalValue, onlineValue, offlineValue, healthValue;
+    private static JLabel headerStatus, clockLabel;
+    private static ChartPanel lossChart, jitterChart, healthChart, deviceChart;
+    private static double animationPhase;
+    private static long lastDashboardSample;
+
+    // ---------------- DATA CLASSES ----------------
+
+    static class DeviceInfo {
+        final int id;
+        final String name, ip;
+        final String hostname, operatingSystem, architecture;
+        final String macAddress;
+        final String deviceType;
+        final int processors;
+        volatile long lastHeartbeat = System.currentTimeMillis();
+        volatile boolean online = true;
+        int lastSequence, packetsReceived, packetsLost;
+        double jitter, previousInterval = -1;
+        long previousArrival = -1;
+        boolean lossAlerted, jitterAlerted, healthAlerted, offlineAlerted;
+
+        DeviceInfo(int id, String name, String ip, String hostname,
+                   String operatingSystem, String architecture, int processors,
+                   String macAddress, String deviceType) {
+            this.id = id;
+            this.name = name;
+            this.ip = ip;
+            this.hostname = hostname;
+            this.operatingSystem = operatingSystem;
+            this.architecture = architecture;
+            this.processors = processors;
+            this.macAddress = macAddress;
+            this.deviceType = deviceType;
+        }
+
+        synchronized void processHeartbeat(int sequence) {
+            long now = System.currentTimeMillis();
+
+            // A client that restarts its sequence counter must not be charged
+            // for thousands of "missing" packets.
+            if (lastSequence > 0 && sequence < lastSequence) {
+                lastSequence = 0;
+                packetsLost = 0;
+            }
+            if (lastSequence > 0 && sequence > lastSequence + 1)
+                packetsLost += sequence - lastSequence - 1;
+
+            packetsReceived++;
+            lastSequence = sequence;
+            lastHeartbeat = now;
+            online = true;
+            offlineAlerted = false;
+
+            if (previousArrival != -1) {
+                double interval = now - previousArrival;
+                if (previousInterval != -1) {
+                    double difference = Math.abs(interval - previousInterval);
+                    jitter = jitter == 0 ? difference : jitter * 0.7 + difference * 0.3;
+                }
+                previousInterval = interval;
+            }
+            previousArrival = now;
+        }
+
+        synchronized double packetLoss() {
+            int total = packetsReceived + packetsLost;
+            return total == 0 ? 0 : packetsLost * 100.0 / total;
+        }
+
+        synchronized int healthScore() {
+            if (!online) return 0;
+            double lossPenalty = Math.min(70, packetLoss() * 2);
+            double jitterPenalty = Math.min(30, jitter * 2);
+            return Math.max(0, Math.min(100,
+                    (int) Math.round(100 - lossPenalty - jitterPenalty)));
+        }
+
+        synchronized String healthStatus() {
+            int score = healthScore();
+            if (score >= 90) return "EXCELLENT";
+            if (score >= 75) return "GOOD";
+            if (score >= 50) return "MODERATE";
+            return "POOR";
+        }
+    }
+
+    /** A device observed on the local network. It is NOT a registered client unless marked. */
+    static class DiscoveredDevice {
+        final String ip;
+        final String hostname;
+        final String mac;
+        final String macSource;
+        final String role;
+        final String reachability;
+        final String openPorts;
+        final String relation;
+
+        DiscoveredDevice(String ip, String hostname, String mac, String macSource,
+                         String role, String reachability, String openPorts, String relation) {
+            this.ip = ip;
+            this.hostname = hostname;
+            this.mac = mac;
+            this.macSource = macSource;
+            this.role = role;
+            this.reachability = reachability;
+            this.openPorts = openPorts;
+            this.relation = relation;
+        }
+    }
+
+    /** A local IPv4 subnet derived from an active network interface. */
+    static class LocalSubnet {
+        final int network;
+        final int prefix;
+        final String interfaceName;
+        final int hostCount;
+
+        LocalSubnet(int network, int prefix, String interfaceName, int hostCount) {
+            this.network = network;
+            this.prefix = prefix;
+            this.interfaceName = interfaceName;
+            this.hostCount = hostCount;
+        }
+
+        String cidr() {
+            return intToIp(network) + "/" + prefix;
+        }
+
+        List<String> hosts() {
+            List<String> addresses = new ArrayList<>();
+            for (int i = 1; i <= hostCount; i++) {
+                addresses.add(intToIp(network + i));
+            }
+            return addresses;
+        }
+    }
+
+    /** One real diagnostic observation, shared by all diagnostic modules. */
+    static class DiagnosticResult {
+        final String time;
+        final String category;
+        final String target;
+        final String status;
+        final double responseMs;
+        final String detail;
+        final String suggestion;
+
+        DiagnosticResult(String category, String target, String status,
+                         double responseMs, String detail, String suggestion) {
+            this.time = LocalTime.now().format(CLOCK);
+            this.category = category;
+            this.target = target;
+            this.status = status;
+            this.responseMs = responseMs;
+            this.detail = detail;
+            this.suggestion = suggestion;
+        }
+
+        Object[] row() {
+            return new Object[] {time, category, target, status,
+                    String.format("%.1f", responseMs), detail, suggestion};
+        }
+    }
+
+    static class MonitoredPort {
+        final int id;
+        final String host;
+        final int port;
+        volatile String status = "CHECKING";
+        volatile double responseTime;
+        volatile String lastChecked = "Not checked yet";
+        volatile ScheduledFuture<?> task;
+
+        MonitoredPort(int id, String host, int port) {
+            this.id = id;
+            this.host = host;
+            this.port = port;
+        }
+    }
+
+    static class MonitoredWebsite {
+        final int id;
+        final String url;
+        final String method;
+        volatile int statusCode;
+        volatile boolean available;
+        volatile double responseTime;
+        volatile int failures;
+        volatile String lastChecked = "Not checked yet";
+        volatile String detail = "Not checked yet";
+        volatile ScheduledFuture<?> task;
+
+        MonitoredWebsite(int id, String url, String method) {
+            this.id = id;
+            this.url = url;
+            this.method = method;
+        }
+    }
+
+    static class GatewayStatus {
+        final String ip;
+        volatile String status = "NOT CHECKED";
+        volatile double responseTime;
+        volatile String delta = "—";
+        volatile String lastChecked = "Not checked yet";
+
+        GatewayStatus(String ip) {
+            this.ip = ip;
+        }
+    }
+
+    static class MonitoredServer {
+        int id, port;
+        String name, ip;
+        volatile String status = "CHECKING";
+        volatile double responseTime;
+        volatile String lastChecked = "Not checked yet";
+        volatile ScheduledFuture<?> task;
+
+        MonitoredServer(int id, String name, String ip, int port) {
+            this.id = id;
+            this.name = name;
+            this.ip = ip;
+            this.port = port;
+        }
+    }
+
+    // ---------------- STARTUP ----------------
+
+    public static void main(String[] args) {
+        initializeFonts();
+        Runtime.getRuntime().addShutdownHook(new Thread(Server::shutdown, "NetWatch-Shutdown"));
+        SwingUtilities.invokeLater(() -> {
+            createDashboard();
+            startTCPServer();
+            startUDPServer();
+            startMonitoring();
+            startAnimation();
+        });
+    }
+
+    /** Stops sockets, timers and background pools when the window is closed. */
+    private static void shutdown() {
+        if (!shuttingDown.compareAndSet(0, 1)) return;
+        if (monitorTimer != null) monitorTimer.stop();
+        if (animationTimer != null) animationTimer.stop();
+        if (tcpServerSocket != null) {
+            try { tcpServerSocket.close(); } catch (IOException ignored) { }
+        }
+        if (udpServerSocket != null) udpServerSocket.close();
+        if (gatewayMonitorTask != null) gatewayMonitorTask.cancel(true);
+        diagnosticExecutor.shutdownNow();
+        availabilityExecutor.shutdownNow();
+        System.out.println("[NetWatch] Services stopped.");
+    }
+
+    private static void initializeFonts() {
+        String family = "Segoe UI";
+        Set<String> installed = new HashSet<>(Arrays.asList(
+                GraphicsEnvironment.getLocalGraphicsEnvironment().getAvailableFontFamilyNames()));
+        if (installed.contains("Inter")) family = "Inter";
+        else if (installed.contains("Aptos")) family = "Aptos";
+        regular = new Font(family, Font.PLAIN, 13);
+        medium = new Font(family, Font.BOLD, 13);
+        bold = new Font(family, Font.BOLD, 17);
+    }
+
+    // ---------------- DASHBOARD SHELL ----------------
+
+    private static void createDashboard() {
+        frame = new JFrame("NETWATCH  |  Network Operations Center");
+        frame.setDefaultCloseOperation(JFrame.DO_NOTHING_ON_CLOSE);
+        frame.addWindowListener(new WindowAdapter() {
+            @Override
+            public void windowClosing(WindowEvent event) {
+                shutdown();
+                frame.dispose();
+                System.exit(0);
+            }
+        });
+        frame.setMinimumSize(new Dimension(1050, 680));
+        frame.setExtendedState(JFrame.MAXIMIZED_BOTH);
+        frame.getContentPane().setBackground(BG);
+        frame.setLayout(new BorderLayout());
+
+        frame.add(createHeader(), BorderLayout.NORTH);
+
+        JTabbedPane tabs = new JTabbedPane();
+        tabs.setFont(new Font(regular.getFamily(), Font.BOLD, 13));
+        tabs.setForeground(TEXT);
+        tabs.setBackground(SURFACE);
+        tabs.setBorder(new EmptyBorder(5, 15, 10, 15));
+        tabs.addTab("  ✦  OVERVIEW  ", createOverviewPanel());
+        tabs.addTab("  ▤  DEVICE INVENTORY  ", createInventoryPanel());
+        tabs.addTab("  ⌖  NETWORK DISCOVERY  ", createDiscoveryPanel());
+        tabs.addTab("  ⌁  CONNECTIVITY  ", createConnectivityPanel());
+        tabs.addTab("  ◉  DNS ANALYZER  ", createDnsPanel());
+        tabs.addTab("  ⚈  PORT MONITOR  ", createPortPanel());
+        tabs.addTab("  ▣  WEBSITE MONITOR  ", createWebsitePanel());
+        tabs.addTab("  ⇄  GATEWAY MONITOR  ", createGatewayPanel());
+        tabs.addTab("  ◈  LIVE ANALYTICS  ", createAnalyticsPanel());
+        tabs.addTab("  ◎  SERVER AVAILABILITY  ", createAvailabilityPanel());
+
+        tabs.addChangeListener(e -> {
+            tabs.repaint();
+        });
+
+        frame.add(tabs, BorderLayout.CENTER);
+        frame.setVisible(true);
+
+        log("NETWATCH INITIALIZED");
+        log("TCP registration service starting on port " + TCP_PORT);
+        log("UDP heartbeat service starting on port " + UDP_PORT);
+        log("Monitoring engine ready");
+    }
+
+    private static JPanel createHeader() {
+        JPanel header = new JPanel(new BorderLayout(18, 0));
+        header.setBackground(SURFACE);
+        header.setBorder(new CompoundBorder(
+                new MatteBorder(0, 0, 1, 0, GRID),
+                new EmptyBorder(15, 25, 15, 25)));
+
+        JPanel brand = new JPanel(new BorderLayout(13, 0));
+        brand.setOpaque(false);
+        PulseMark mark = new PulseMark();
+        headerMark = mark;
+        mark.setPreferredSize(new Dimension(52, 52));
+
+        JPanel titles = new JPanel();
+        titles.setOpaque(false);
+        titles.setLayout(new BoxLayout(titles, BoxLayout.Y_AXIS));
+        JLabel name = new JLabel("NETWATCH");
+        name.setFont(new Font(regular.getFamily(), Font.BOLD, 25));
+        name.setForeground(PURPLE);
+        JLabel tagline = new JLabel("INTELLIGENT NETWORK MONITORING");
+        tagline.setFont(new Font(regular.getFamily(), Font.BOLD, 10));
+        tagline.setForeground(MUTED);
+        titles.add(name);
+        titles.add(Box.createVerticalStrut(3));
+        titles.add(tagline);
+        brand.add(mark, BorderLayout.WEST);
+        brand.add(titles, BorderLayout.CENTER);
+
+        JPanel right = new JPanel(new FlowLayout(FlowLayout.RIGHT, 18, 10));
+        right.setOpaque(false);
+        headerStatus = new JLabel("●  STARTING SERVICES");
+        headerStatus.setFont(medium);
+        headerStatus.setForeground(AMBER);
+        clockLabel = new JLabel("--:--:--");
+        clockLabel.setFont(new Font("Consolas", Font.BOLD, 14));
+        clockLabel.setForeground(TEXT);
+        right.add(headerStatus);
+        right.add(clockLabel);
+
+        header.add(brand, BorderLayout.WEST);
+        header.add(right, BorderLayout.EAST);
+        return header;
+    }
+
+    static class PulseMark extends JPanel {
+        PulseMark() { setOpaque(false); }
+
+        @Override
+        protected void paintComponent(Graphics graphics) {
+            super.paintComponent(graphics);
+            Graphics2D g = (Graphics2D) graphics.create();
+            g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+            int pulse = (int)(3 + 4 * (0.5 + 0.5 * Math.sin(animationPhase * 2)));
+            g.setColor(new Color(PURPLE.getRed(), PURPLE.getGreen(), PURPLE.getBlue(), 35));
+            g.fillOval(2, 2, getWidth() - 4, getHeight() - 4);
+            g.setColor(new Color(PINK.getRed(), PINK.getGreen(), PINK.getBlue(), 65));
+            g.fillOval(9 - pulse / 2, 9 - pulse / 2,
+                    getWidth() - 18 + pulse, getHeight() - 18 + pulse);
+            g.setColor(new Color(246, 240, 255));
+            g.fillOval(10, 10, getWidth() - 20, getHeight() - 20);
+            g.setColor(PURPLE);
+            g.setStroke(new BasicStroke(2.5f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+            int mid = getHeight() / 2;
+            int[] xs = {13, 18, 22, 26, 30, 35, 39};
+            int[] ys = {mid, mid, mid - 7, mid + 8, mid - 4, mid, mid};
+            for (int i = 0; i < xs.length - 1; i++)
+                g.drawLine(xs[i], ys[i], xs[i + 1], ys[i + 1]);
+            g.dispose();
+        }
+    }
+
+    // ---------------- OVERVIEW ----------------
+
+    private static JPanel createOverviewPanel() {
+        JPanel page = pagePanel();
+        page.setLayout(new BorderLayout(0, 14));
+
+        JPanel top = new JPanel(new BorderLayout(0, 12));
+        top.setOpaque(false);
+        JPanel heading = new JPanel();
+        heading.setOpaque(false);
+        heading.setLayout(new BoxLayout(heading, BoxLayout.Y_AXIS));
+        heading.add(sectionTitle("Network overview"));
+        heading.add(Box.createVerticalStrut(4));
+        heading.add(smallText("A live view of your registered devices and network health"));
+
+        JPanel stats = new JPanel(new GridLayout(1, 4, 14, 0));
+        stats.setOpaque(false);
+        stats.add(statCard("REGISTERED DEVICES", "0", "All known devices", PURPLE, "⌘", v -> totalValue = v));
+        stats.add(statCard("ONLINE", "0", "Sending heartbeats", GREEN, "●", v -> onlineValue = v));
+        stats.add(statCard("OFFLINE", "0", "Not responding", RED, "!", v -> offlineValue = v));
+        stats.add(statCard("AVERAGE HEALTH", "0", "Out of 100 points", AMBER, "↗", v -> healthValue = v));
+        top.add(heading, BorderLayout.NORTH);
+        top.add(stats, BorderLayout.CENTER);
+
+        JPanel tableHeading = new JPanel(new BorderLayout());
+        tableHeading.setOpaque(false);
+        tableHeading.add(sectionTitle("Connected devices"), BorderLayout.WEST);
+        searchField = new JTextField();
+        searchField.setFont(regular);
+        searchField.setForeground(TEXT);
+        searchField.setCaretColor(PURPLE);
+        searchField.setBackground(Color.WHITE);
+        searchField.setPreferredSize(new Dimension(245, 37));
+        searchField.setBorder(new CompoundBorder(new LineBorder(GRID, 1, true),
+                new EmptyBorder(6, 11, 6, 11)));
+        searchField.setToolTipText("Search by device name, ID or IP address");
+        tableHeading.add(searchField, BorderLayout.EAST);
+
+        String[] columns = {"ID", "DEVICE", "IP ADDRESS", "HOSTNAME", "OPERATING SYSTEM",
+                "ARCHITECTURE", "CPU CORES", "STATUS", "LAST SEEN",
+                "PACKET LOSS", "JITTER (ms)", "HEALTH", "CONDITION"};
+        deviceModel = new DefaultTableModel(columns, 0) {
+            @Override public boolean isCellEditable(int row, int col) { return false; }
+        };
+        deviceTable = new JTable(deviceModel);
+        styleTable(deviceTable);
+        deviceTable.setAutoCreateRowSorter(true);
+        deviceTable.setAutoResizeMode(JTable.AUTO_RESIZE_OFF);
+        deviceTable.getColumnModel().getColumn(7).setCellRenderer(new StatusRenderer());
+        deviceTable.getColumnModel().getColumn(12).setCellRenderer(new HealthRenderer());
+        int[] widths = {50, 140, 120, 150, 145, 105, 75, 90, 105, 95, 95, 75, 105};
+        for (int i = 0; i < widths.length; i++)
+            deviceTable.getColumnModel().getColumn(i).setPreferredWidth(widths[i]);
+
+        JScrollPane tableScroll = new JScrollPane(deviceTable);
+        styleScrollPane(tableScroll);
+
+        JPanel tableCard = cardPanel();
+        tableCard.setLayout(new BorderLayout(0, 10));
+        tableCard.setBorder(new EmptyBorder(15, 16, 15, 16));
+        tableCard.add(tableHeading, BorderLayout.NORTH);
+        tableCard.add(tableScroll, BorderLayout.CENTER);
+
+        JPanel logCard = cardPanel();
+        logCard.setLayout(new BorderLayout(0, 8));
+        logCard.setBorder(new EmptyBorder(12, 16, 12, 16));
+        JPanel logHeader = new JPanel(new BorderLayout());
+        logHeader.setOpaque(false);
+        logHeader.add(sectionTitleSmall("ACTIVITY STREAM"), BorderLayout.WEST);
+        JLabel live = new JLabel("● LIVE");
+        live.setFont(new Font(regular.getFamily(), Font.BOLD, 10));
+        live.setForeground(GREEN);
+        logHeader.add(live, BorderLayout.EAST);
+
+        activityLog = new JTextArea();
+        activityLog.setEditable(false);
+        activityLog.setFont(new Font("Consolas", Font.PLAIN, 11));
+        activityLog.setForeground(TEXT);
+        activityLog.setBackground(new Color(250, 248, 253));
+        activityLog.setBorder(new EmptyBorder(5, 7, 5, 7));
+        JScrollPane logScroll = new JScrollPane(activityLog);
+        logScroll.setBorder(null);
+        logScroll.getViewport().setBackground(activityLog.getBackground());
+        logCard.add(logHeader, BorderLayout.NORTH);
+        logCard.add(logScroll, BorderLayout.CENTER);
+        logCard.setPreferredSize(new Dimension(100, 145));
+
+        JSplitPane split = new JSplitPane(JSplitPane.VERTICAL_SPLIT, tableCard, logCard);
+        split.setResizeWeight(0.78);
+        split.setDividerSize(7);
+        split.setBorder(null);
+        split.setBackground(BG);
+
+        page.add(top, BorderLayout.NORTH);
+        page.add(split, BorderLayout.CENTER);
+
+        searchField.getDocument().addDocumentListener(new DocumentListener() {
+            public void insertUpdate(DocumentEvent e) { updateDeviceTable(); }
+            public void removeUpdate(DocumentEvent e) { updateDeviceTable(); }
+            public void changedUpdate(DocumentEvent e) { updateDeviceTable(); }
+        });
+        return page;
+    }
+
+    // ---------------- DEVICE INVENTORY ----------------
+
+    private static JPanel createInventoryPanel() {
+        JPanel page = pagePanel();
+        page.setLayout(new BorderLayout(0, 12));
+
+        JPanel heading = new JPanel();
+        heading.setOpaque(false);
+        heading.setLayout(new BoxLayout(heading, BoxLayout.Y_AXIS));
+        heading.add(sectionTitle("Device inventory"));
+        heading.add(Box.createVerticalStrut(4));
+        heading.add(smallText("Only information actually reported by registered clients is shown"));
+
+        JButton refresh = actionButton("↻  REFRESH");
+        JButton details = actionButton("VIEW DETAILS");
+        refresh.addActionListener(e -> {
+            updateInventoryTable();
+            log("Inventory refreshed");
+        });
+        details.addActionListener(e -> showDeviceDetails());
+
+        JPanel actions = new JPanel(new FlowLayout(FlowLayout.RIGHT, 9, 0));
+        actions.setOpaque(false);
+        actions.add(refresh);
+        actions.add(details);
+
+        JPanel top = new JPanel(new BorderLayout(0, 10));
+        top.setOpaque(false);
+        top.add(heading, BorderLayout.NORTH);
+        top.add(actions, BorderLayout.SOUTH);
+
+        JPanel filters = new JPanel(new FlowLayout(FlowLayout.LEFT, 10, 0));
+        filters.setOpaque(false);
+        inventorySearch = new JTextField(22);
+        inventorySearch.setFont(regular);
+        inventorySearch.setBackground(Color.WHITE);
+        inventorySearch.setBorder(new CompoundBorder(new LineBorder(GRID, 1, true),
+                new EmptyBorder(5, 9, 5, 9)));
+        inventorySearch.setToolTipText("Search name, hostname, IP, MAC, OS or type");
+
+        inventoryStatusFilter = new JComboBox<>(
+                new String[] {"All statuses", "ONLINE", "OFFLINE"});
+        inventoryTypeFilter = new JComboBox<>(
+                new String[] {"All types", "Computer", "Mobile device", "Unknown", "Unavailable"});
+        styleCombo(inventoryStatusFilter);
+        styleCombo(inventoryTypeFilter);
+
+        filters.add(new JLabel("Search:"));
+        filters.add(inventorySearch);
+        filters.add(new JLabel("Status:"));
+        filters.add(inventoryStatusFilter);
+        filters.add(new JLabel("Type:"));
+        filters.add(inventoryTypeFilter);
+
+        String[] columns = {"ID", "DEVICE", "HOSTNAME", "IP ADDRESS", "MAC ADDRESS",
+                "DEVICE TYPE", "OPERATING SYSTEM", "ARCHITECTURE", "CPU CORES",
+                "STATUS", "LAST HEARTBEAT", "HEALTH", "PACKET LOSS", "JITTER (ms)"};
+        inventoryModel = new DefaultTableModel(columns, 0) {
+            @Override public boolean isCellEditable(int row, int col) { return false; }
+        };
+        inventoryTable = new JTable(inventoryModel);
+        styleTable(inventoryTable);
+        inventoryTable.setAutoCreateRowSorter(true);
+        inventoryTable.setAutoResizeMode(JTable.AUTO_RESIZE_OFF);
+        inventoryTable.getColumnModel().getColumn(9).setCellRenderer(new StatusRenderer());
+        inventoryTable.getColumnModel().getColumn(11).setCellRenderer(new HealthScoreRenderer());
+
+        int[] widths = {50, 130, 140, 120, 155, 105, 155, 105, 80, 90, 165, 75, 95, 90};
+        for (int i = 0; i < widths.length; i++) {
+            inventoryTable.getColumnModel().getColumn(i).setPreferredWidth(widths[i]);
+        }
+
+        JScrollPane scroll = new JScrollPane(inventoryTable);
+        styleScrollPane(scroll);
+        JPanel tableCard = cardPanel();
+        tableCard.setLayout(new BorderLayout());
+        tableCard.setBorder(new EmptyBorder(14, 14, 14, 14));
+        tableCard.add(scroll, BorderLayout.CENTER);
+
+        JPanel body = new JPanel(new BorderLayout(0, 10));
+        body.setOpaque(false);
+        body.add(filters, BorderLayout.NORTH);
+        body.add(tableCard, BorderLayout.CENTER);
+
+        inventorySearch.getDocument().addDocumentListener(new DocumentListener() {
+            public void insertUpdate(DocumentEvent e) { updateInventoryTable(); }
+            public void removeUpdate(DocumentEvent e) { updateInventoryTable(); }
+            public void changedUpdate(DocumentEvent e) { updateInventoryTable(); }
+        });
+        inventoryStatusFilter.addActionListener(e -> updateInventoryTable());
+        inventoryTypeFilter.addActionListener(e -> updateInventoryTable());
+
+        page.add(top, BorderLayout.NORTH);
+        page.add(body, BorderLayout.CENTER);
+        updateInventoryTable();
+        return page;
+    }
+
+    private static void styleCombo(JComboBox<String> combo) {
+        combo.setFont(regular);
+        combo.setBackground(Color.WHITE);
+        combo.setForeground(TEXT);
+        combo.setFocusable(false);
+    }
+
+    private static void showDeviceDetails() {
+        int selected = inventoryTable.getSelectedRow();
+        if (selected < 0) {
+            showMessage("Select a device in the inventory table first.");
+            return;
+        }
+        int row = inventoryTable.convertRowIndexToModel(selected);
+        int id = (int) inventoryModel.getValueAt(row, 0);
+        DeviceInfo device = devices.get(id);
+        if (device == null) {
+            showMessage("That device is no longer registered.");
+            return;
+        }
+        synchronized (device) {
+            String details = String.join("\n",
+                    "Device ID      : " + device.id,
+                    "Device name    : " + device.name,
+                    "Hostname       : " + device.hostname,
+                    "IP address     : " + device.ip,
+                    "MAC address    : " + device.macAddress,
+                    "Device type    : " + device.deviceType + " (OS-based classification)",
+                    "Operating sys. : " + device.operatingSystem,
+                    "Architecture   : " + device.architecture,
+                    "CPU cores      : " + device.processors,
+                    "Status         : " + (device.online ? "ONLINE" : "OFFLINE"),
+                    "Last heartbeat : " + formatTimestamp(device.lastHeartbeat),
+                    "Health score   : " + device.healthScore() + " / 100 (" + device.healthStatus() + ")",
+                    "Packet loss    : " + String.format("%.2f%%", device.packetLoss()),
+                    "Heartbeat jitter: " + String.format("%.2f ms", device.jitter));
+            JOptionPane.showMessageDialog(frame, details,
+                    "Device details — " + device.name, JOptionPane.INFORMATION_MESSAGE);
+        }
+    }
+
+    private static String formatTimestamp(long millis) {
+        return LocalDateTime.ofInstant(Instant.ofEpochMilli(millis), ZoneId.systemDefault())
+                .format(FULL_TIME);
+    }
+
+    // ---------------- NETWORK DISCOVERY ----------------
+
+    private static JPanel createDiscoveryPanel() {
+        JPanel page = pagePanel();
+        page.setLayout(new BorderLayout(0, 12));
+
+        JPanel heading = new JPanel();
+        heading.setOpaque(false);
+        heading.setLayout(new BoxLayout(heading, BoxLayout.Y_AXIS));
+        heading.add(sectionTitle("Authorized local network discovery"));
+        heading.add(Box.createVerticalStrut(4));
+        heading.add(smallText("Uses local interfaces, reachability checks, DNS, ARP cache and common TCP ports"));
+        heading.add(smallText("No reply is never reported as 'offline': ICMP and ports may be filtered."));
+
+        discoveryAuthorization = new JCheckBox("I am authorized to scan this local network");
+        discoveryAuthorization.setFont(regular);
+        discoveryAuthorization.setForeground(TEXT);
+        discoveryAuthorization.setOpaque(false);
+
+        discoveryScanButton = actionButton("⌕  DISCOVER");
+        discoveryCancelButton = actionButton("CANCEL");
+        discoveryCancelButton.setEnabled(false);
+        discoveryScanButton.addActionListener(e -> startDiscovery());
+        discoveryCancelButton.addActionListener(e -> {
+            if (discoveryWorker != null) discoveryWorker.cancel(true);
+        });
+
+        JPanel actions = new JPanel(new FlowLayout(FlowLayout.LEFT, 9, 0));
+        actions.setOpaque(false);
+        actions.add(discoveryAuthorization);
+        actions.add(discoveryScanButton);
+        actions.add(discoveryCancelButton);
+
+        JPanel top = new JPanel(new BorderLayout(0, 10));
+        top.setOpaque(false);
+        top.add(heading, BorderLayout.NORTH);
+        top.add(actions, BorderLayout.SOUTH);
+
+        discoverySummary = smallText(
+                "No discovery run yet. Subnets are read from this computer's active interfaces.");
+        discoveryProgress = new JProgressBar(0, 100);
+        discoveryProgress.setStringPainted(true);
+        discoveryProgress.setForeground(PURPLE);
+        discoveryProgress.setBackground(new Color(240, 235, 250));
+
+        JPanel status = new JPanel(new BorderLayout(0, 6));
+        status.setOpaque(false);
+        status.add(discoverySummary, BorderLayout.NORTH);
+        status.add(discoveryProgress, BorderLayout.SOUTH);
+
+        String[] columns = {"IP ADDRESS", "HOSTNAME", "MAC ADDRESS", "MAC SOURCE",
+                "ROLE", "REACHABILITY", "OPEN TCP PORTS", "RELATION"};
+        discoveryModel = new DefaultTableModel(columns, 0) {
+            @Override public boolean isCellEditable(int row, int col) { return false; }
+        };
+        discoveryTable = new JTable(discoveryModel);
+        styleTable(discoveryTable);
+        discoveryTable.setAutoCreateRowSorter(true);
+        discoveryTable.setAutoResizeMode(JTable.AUTO_RESIZE_OFF);
+        discoveryTable.getColumnModel().getColumn(5).setCellRenderer(new DiscoveryReachRenderer());
+        int[] widths = {125, 165, 155, 165, 130, 185, 150, 250};
+        for (int i = 0; i < widths.length; i++) {
+            discoveryTable.getColumnModel().getColumn(i).setPreferredWidth(widths[i]);
+        }
+
+        JScrollPane scroll = new JScrollPane(discoveryTable);
+        styleScrollPane(scroll);
+        JPanel tableCard = cardPanel();
+        tableCard.setLayout(new BorderLayout());
+        tableCard.setBorder(new EmptyBorder(14, 14, 14, 14));
+        tableCard.add(scroll, BorderLayout.CENTER);
+
+        JPanel body = new JPanel(new BorderLayout(0, 10));
+        body.setOpaque(false);
+        body.add(status, BorderLayout.NORTH);
+        body.add(tableCard, BorderLayout.CENTER);
+
+        page.add(top, BorderLayout.NORTH);
+        page.add(body, BorderLayout.CENTER);
+        return page;
+    }
+
+    private interface ValueSetter { void set(JLabel label); }
+
+    private static JPanel statCard(String title, String initial, String detail,
+                                   Color accent, String icon, ValueSetter setter) {
+        JPanel card = cardPanel();
+        card.setLayout(new BorderLayout(8, 4));
+        card.setBorder(new EmptyBorder(14, 17, 14, 17));
+        JPanel top = new JPanel(new BorderLayout());
+        top.setOpaque(false);
+        JLabel heading = new JLabel(title);
+        heading.setFont(new Font(regular.getFamily(), Font.BOLD, 10));
+        heading.setForeground(MUTED);
+        JLabel symbol = new JLabel(icon);
+        symbol.setFont(new Font(regular.getFamily(), Font.BOLD, 20));
+        symbol.setForeground(accent);
+        top.add(heading, BorderLayout.WEST);
+        top.add(symbol, BorderLayout.EAST);
+
+        JLabel value = new JLabel(initial);
+        value.setFont(new Font(regular.getFamily(), Font.BOLD, 30));
+        value.setForeground(TEXT);
+        JLabel note = new JLabel(detail);
+        note.setFont(new Font(regular.getFamily(), Font.PLAIN, 11));
+        note.setForeground(MUTED);
+        card.add(top, BorderLayout.NORTH);
+        card.add(value, BorderLayout.CENTER);
+        card.add(note, BorderLayout.SOUTH);
+        setter.set(value);
+        return card;
+    }
+
+    // ---------------- PHASE 3 DIAGNOSTIC PANELS ----------------
+
+    private static void styleInput(JTextField field) {
+        field.setFont(regular);
+        field.setForeground(TEXT);
+        field.setCaretColor(PURPLE);
+        field.setBackground(Color.WHITE);
+        field.setBorder(new CompoundBorder(new LineBorder(GRID, 1, true),
+                new EmptyBorder(5, 9, 5, 9)));
+    }
+
+    private static JCheckBox authorizedBox(String text) {
+        JCheckBox box = new JCheckBox(text);
+        box.setFont(regular);
+        box.setForeground(TEXT);
+        box.setOpaque(false);
+        return box;
+    }
+
+    private static DefaultTableModel resultModel(String[] columns) {
+        return new DefaultTableModel(columns, 0) {
+            @Override public boolean isCellEditable(int row, int col) { return false; }
+        };
+    }
+
+    private static JTable resultTable(DefaultTableModel model, int[] widths) {
+        JTable table = new JTable(model);
+        styleTable(table);
+        table.setAutoCreateRowSorter(true);
+        table.setAutoResizeMode(JTable.AUTO_RESIZE_OFF);
+        for (int i = 0; i < widths.length; i++) {
+            table.getColumnModel().getColumn(i).setPreferredWidth(widths[i]);
+        }
+        return table;
+    }
+
+    private static void addTableRow(DefaultTableModel model, Object[] row) {
+        if (model == null) return;
+        SwingUtilities.invokeLater(() -> model.addRow(row));
+    }
+
+    private static JPanel labelled(String text, JComponent component) {
+        JPanel panel = new JPanel(new FlowLayout(FlowLayout.LEFT, 5, 0));
+        panel.setOpaque(false);
+        JLabel label = new JLabel(text);
+        label.setFont(regular);
+        label.setForeground(TEXT);
+        panel.add(label);
+        panel.add(component);
+        return panel;
+    }
+
+    private static void runBackground(Runnable work, Runnable finish) {
+        new SwingWorker<Void, Void>() {
+            @Override
+            protected Void doInBackground() {
+                try {
+                    work.run();
+                } catch (Exception e) {
+                    recordDiagnostic(new DiagnosticResult("SYSTEM", "-", "ERROR", 0,
+                            "Diagnostic error: " + e.getMessage(),
+                            "Check the target and try again."));
+                }
+                return null;
+            }
+
+            @Override
+            protected void done() {
+                if (finish != null) finish.run();
+            }
+        }.execute();
+    }
+
+    private static JPanel createConnectivityPanel() {
+        JPanel page = pagePanel();
+        page.setLayout(new BorderLayout(0, 12));
+
+        JPanel heading = new JPanel();
+        heading.setOpaque(false);
+        heading.setLayout(new BoxLayout(heading, BoxLayout.Y_AXIS));
+        heading.add(sectionTitle("Connectivity diagnostics"));
+        heading.add(Box.createVerticalStrut(4));
+        heading.add(smallText("ICMP reachability plus a TCP fallback so blocked ping is not called offline"));
+
+        connectivityTarget = new JTextField("127.0.0.1", 24);
+        styleInput(connectivityTarget);
+        JButton test = actionButton("⌁  TEST CONNECTION");
+
+        JPanel controls = new JPanel(new FlowLayout(FlowLayout.LEFT, 9, 0));
+        controls.setOpaque(false);
+        controls.add(labelled("Target", connectivityTarget));
+        controls.add(test);
+
+        JPanel top = new JPanel(new BorderLayout(0, 10));
+        top.setOpaque(false);
+        top.add(heading, BorderLayout.NORTH);
+        top.add(controls, BorderLayout.SOUTH);
+
+        connectivityModel = resultModel(new String[] {"TIME", "TARGET", "STATUS",
+                "RESPONSE (ms)", "DETAIL", "SUGGESTION"});
+        JTable table = resultTable(connectivityModel,
+                new int[] {75, 165, 100, 110, 280, 330});
+        table.getColumnModel().getColumn(2).setCellRenderer(new DiagnosticStatusRenderer());
+
+        JScrollPane resultScroll = new JScrollPane(table);
+        styleScrollPane(resultScroll);
+        JPanel resultCard = cardPanel();
+        resultCard.setLayout(new BorderLayout());
+        resultCard.setBorder(new EmptyBorder(13, 13, 13, 13));
+        resultCard.add(resultScroll, BorderLayout.CENTER);
+
+        diagnosticHistoryModel = resultModel(new String[] {"TIME", "MODULE", "TARGET",
+                "STATUS", "RESPONSE (ms)", "DETAIL", "SUGGESTION"});
+        JTable history = resultTable(diagnosticHistoryModel,
+                new int[] {75, 135, 155, 100, 110, 260, 320});
+        history.getColumnModel().getColumn(3).setCellRenderer(new DiagnosticStatusRenderer());
+
+        JScrollPane historyScroll = new JScrollPane(history);
+        styleScrollPane(historyScroll);
+        JPanel historyCard = cardPanel();
+        historyCard.setLayout(new BorderLayout(0, 8));
+        historyCard.setBorder(new EmptyBorder(13, 13, 13, 13));
+        historyCard.add(sectionTitleSmall("SHARED DIAGNOSTIC HISTORY (THIS SESSION)"),
+                BorderLayout.NORTH);
+        historyCard.add(historyScroll, BorderLayout.CENTER);
+
+        JSplitPane split = new JSplitPane(JSplitPane.VERTICAL_SPLIT,
+                resultCard, historyCard);
+        split.setResizeWeight(0.58);
+        split.setDividerSize(7);
+        split.setBorder(null);
+        split.setBackground(BG);
+
+        test.addActionListener(e -> {
+            String target = connectivityTarget.getText().trim();
+            if (target.isEmpty()) {
+                showMessage("Enter a hostname or IP address first.");
+                return;
+            }
+            test.setEnabled(false);
+            runBackground(() -> testConnectivity(target), () -> test.setEnabled(true));
+        });
+
+        page.add(top, BorderLayout.NORTH);
+        page.add(split, BorderLayout.CENTER);
+        return page;
+    }
+
+    private static JPanel createDnsPanel() {
+        JPanel page = pagePanel();
+        page.setLayout(new BorderLayout(0, 12));
+
+        JPanel heading = new JPanel();
+        heading.setOpaque(false);
+        heading.setLayout(new BoxLayout(heading, BoxLayout.Y_AXIS));
+        heading.add(sectionTitle("DNS analyzer"));
+        heading.add(Box.createVerticalStrut(4));
+        heading.add(smallText("Real name resolution with measured elapsed time"));
+
+        dnsTarget = new JTextField("localhost", 24);
+        styleInput(dnsTarget);
+        dnsMode = new JComboBox<>(new String[] {"Resolve addresses", "Reverse lookup (IP)"});
+        styleCombo(dnsMode);
+        JButton resolve = actionButton("◉  RESOLVE");
+
+        JPanel controls = new JPanel(new FlowLayout(FlowLayout.LEFT, 9, 0));
+        controls.setOpaque(false);
+        controls.add(labelled("Domain / IP", dnsTarget));
+        controls.add(dnsMode);
+        controls.add(resolve);
+
+        JPanel top = new JPanel(new BorderLayout(0, 10));
+        top.setOpaque(false);
+        top.add(heading, BorderLayout.NORTH);
+        top.add(controls, BorderLayout.SOUTH);
+
+        dnsModel = resultModel(new String[] {"TIME", "QUERY", "RESOLVED ADDRESSES",
+                "TIME (ms)", "STATUS", "DETAIL"});
+        JTable table = resultTable(dnsModel, new int[] {75, 150, 330, 95, 100, 330});
+        table.getColumnModel().getColumn(4).setCellRenderer(new DiagnosticStatusRenderer());
+
+        JScrollPane scroll = new JScrollPane(table);
+        styleScrollPane(scroll);
+        JPanel card = cardPanel();
+        card.setLayout(new BorderLayout());
+        card.setBorder(new EmptyBorder(13, 13, 13, 13));
+        card.add(scroll, BorderLayout.CENTER);
+
+        resolve.addActionListener(e -> {
+            String query = dnsTarget.getText().trim();
+            if (query.isEmpty()) {
+                showMessage("Enter a domain name or IP address first.");
+                return;
+            }
+            boolean reverse = dnsMode.getSelectedIndex() == 1;
+            resolve.setEnabled(false);
+            runBackground(() -> resolveDns(query, reverse), () -> resolve.setEnabled(true));
+        });
+
+        page.add(top, BorderLayout.NORTH);
+        page.add(card, BorderLayout.CENTER);
+        return page;
+    }
+
+    private static JPanel createPortPanel() {
+        JPanel page = pagePanel();
+        page.setLayout(new BorderLayout(0, 12));
+
+        JPanel heading = new JPanel();
+        heading.setOpaque(false);
+        heading.setLayout(new BoxLayout(heading, BoxLayout.Y_AXIS));
+        heading.add(sectionTitle("Port monitoring"));
+        heading.add(Box.createVerticalStrut(4));
+        heading.add(smallText("Only test hosts and ports you are authorized to check"));
+
+        portHost = new JTextField("127.0.0.1", 20);
+        portNumber = new JTextField("5000", 7);
+        styleInput(portHost);
+        styleInput(portNumber);
+        portAuthorized = authorizedBox("Authorized target");
+
+        JButton check = actionButton("CHECK PORT");
+        JButton add = actionButton("+  WATCH");
+        JButton remove = actionButton("REMOVE");
+        JButton checkAll = actionButton("↻  CHECK ALL");
+
+        JPanel controls = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
+        controls.setOpaque(false);
+        controls.add(labelled("Host", portHost));
+        controls.add(labelled("Port", portNumber));
+        controls.add(portAuthorized);
+        controls.add(check);
+        controls.add(add);
+        controls.add(remove);
+        controls.add(checkAll);
+
+        JPanel top = new JPanel(new BorderLayout(0, 9));
+        top.setOpaque(false);
+        top.add(heading, BorderLayout.NORTH);
+        top.add(controls, BorderLayout.CENTER);
+
+        portLastResult = smallText("No port checked yet.");
+        top.add(portLastResult, BorderLayout.SOUTH);
+
+        portModel = resultModel(new String[] {"ID", "HOST", "PORT", "STATUS",
+                "RESPONSE (ms)", "LAST CHECKED"});
+        JTable table = resultTable(portModel, new int[] {55, 180, 80, 125, 130, 150});
+        table.getColumnModel().getColumn(3).setCellRenderer(new DiagnosticStatusRenderer());
+
+        JScrollPane scroll = new JScrollPane(table);
+        styleScrollPane(scroll);
+        JPanel card = cardPanel();
+        card.setLayout(new BorderLayout());
+        card.setBorder(new EmptyBorder(13, 13, 13, 13));
+        card.add(scroll, BorderLayout.CENTER);
+
+        check.addActionListener(e -> {
+            ParsedTarget target = readPortTarget();
+            if (target == null) return;
+            check.setEnabled(false);
+            runBackground(() -> {
+                DiagnosticResult result = checkPort(target.host, target.port, null);
+                SwingUtilities.invokeLater(() -> portLastResult.setText(
+                        target.host + ":" + target.port + " — " + result.status
+                                + " — " + result.detail));
+            }, () -> check.setEnabled(true));
+        });
+
+        add.addActionListener(e -> addMonitoredPort());
+        remove.addActionListener(e -> removeMonitoredPort(table));
+        checkAll.addActionListener(e -> {
+            for (MonitoredPort entry : monitoredPorts.values()) {
+                diagnosticExecutor.execute(() -> checkPort(entry.host, entry.port, entry));
+            }
+            log("Manual port monitoring check requested");
+        });
+
+        page.add(top, BorderLayout.NORTH);
+        page.add(card, BorderLayout.CENTER);
+        return page;
+    }
+
+    private static JPanel createWebsitePanel() {
+        JPanel page = pagePanel();
+        page.setLayout(new BorderLayout(0, 12));
+
+        JPanel heading = new JPanel();
+        heading.setOpaque(false);
+        heading.setLayout(new BoxLayout(heading, BoxLayout.Y_AXIS));
+        heading.add(sectionTitle("Website and API monitoring"));
+        heading.add(Box.createVerticalStrut(4));
+        heading.add(smallText("Real HTTP/HTTPS responses, status codes and repeated-failure counts"));
+
+        websiteUrl = new JTextField("https://example.com", 30);
+        styleInput(websiteUrl);
+        websiteMethod = new JComboBox<>(new String[] {"GET", "HEAD"});
+        styleCombo(websiteMethod);
+        websiteAuthorized = authorizedBox("Authorized target");
+
+        JButton check = actionButton("CHECK NOW");
+        JButton add = actionButton("+  WATCH");
+        JButton remove = actionButton("REMOVE");
+        JButton checkAll = actionButton("↻  CHECK ALL");
+
+        JPanel controls = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
+        controls.setOpaque(false);
+        controls.add(labelled("URL", websiteUrl));
+        controls.add(websiteMethod);
+        controls.add(websiteAuthorized);
+        controls.add(check);
+        controls.add(add);
+        controls.add(remove);
+        controls.add(checkAll);
+
+        JPanel top = new JPanel(new BorderLayout(0, 9));
+        top.setOpaque(false);
+        top.add(heading, BorderLayout.NORTH);
+        top.add(controls, BorderLayout.CENTER);
+
+        websiteLastResult = smallText("No website checked yet.");
+        top.add(websiteLastResult, BorderLayout.SOUTH);
+
+        websiteModel = resultModel(new String[] {"ID", "URL", "METHOD", "AVAILABILITY",
+                "HTTP CODE", "RESPONSE (ms)", "FAILURES", "LAST CHECKED", "DETAIL"});
+        JTable table = resultTable(websiteModel,
+                new int[] {55, 260, 75, 120, 95, 120, 80, 130, 280});
+        table.getColumnModel().getColumn(3).setCellRenderer(new DiagnosticStatusRenderer());
+
+        JScrollPane scroll = new JScrollPane(table);
+        styleScrollPane(scroll);
+        JPanel card = cardPanel();
+        card.setLayout(new BorderLayout());
+        card.setBorder(new EmptyBorder(13, 13, 13, 13));
+        card.add(scroll, BorderLayout.CENTER);
+
+        check.addActionListener(e -> {
+            String url = websiteUrl.getText().trim();
+            if (!validWebsiteUrl(url)) {
+                showMessage("Enter a full URL beginning with http:// or https://");
+                return;
+            }
+            if (!websiteAuthorized.isSelected()) {
+                showMessage("Confirm that you are authorized to monitor this target.");
+                return;
+            }
+            String method = String.valueOf(websiteMethod.getSelectedItem());
+            check.setEnabled(false);
+            runBackground(() -> {
+                DiagnosticResult result = checkWebsite(new MonitoredWebsite(0, url, method));
+                SwingUtilities.invokeLater(() -> websiteLastResult.setText(
+                        url + " — " + result.status + " — " + result.detail));
+            }, () -> check.setEnabled(true));
+        });
+
+        add.addActionListener(e -> addMonitoredWebsite());
+        remove.addActionListener(e -> removeMonitoredWebsite(table));
+        checkAll.addActionListener(e -> {
+            for (MonitoredWebsite site : monitoredWebsites.values()) {
+                diagnosticExecutor.execute(() -> checkWebsite(site));
+            }
+            log("Manual website monitoring check requested");
+        });
+
+        page.add(top, BorderLayout.NORTH);
+        page.add(card, BorderLayout.CENTER);
+        return page;
+    }
+
+    private static JPanel createGatewayPanel() {
+        JPanel page = pagePanel();
+        page.setLayout(new BorderLayout(0, 12));
+
+        JPanel heading = new JPanel();
+        heading.setOpaque(false);
+        heading.setLayout(new BoxLayout(heading, BoxLayout.Y_AXIS));
+        heading.add(sectionTitle("Gateway monitoring"));
+        heading.add(Box.createVerticalStrut(4));
+        heading.add(smallText("Default gateway from ipconfig, or a manually entered gateway"));
+
+        gatewayInput = new JTextField(22);
+        styleInput(gatewayInput);
+        JButton detect = actionButton("DETECT GATEWAY");
+        JButton check = actionButton("CHECK GATEWAY");
+        gatewayMonitorButton = actionButton("START MONITOR");
+
+        JPanel controls = new JPanel(new FlowLayout(FlowLayout.LEFT, 9, 0));
+        controls.setOpaque(false);
+        controls.add(labelled("Gateway IP", gatewayInput));
+        controls.add(detect);
+        controls.add(check);
+        controls.add(gatewayMonitorButton);
+
+        JPanel top = new JPanel(new BorderLayout(0, 9));
+        top.setOpaque(false);
+        top.add(heading, BorderLayout.NORTH);
+        top.add(controls, BorderLayout.CENTER);
+
+        gatewaySummary = smallText(
+                "No gateway checked yet. Detection reads the Windows routing configuration.");
+        top.add(gatewaySummary, BorderLayout.SOUTH);
+
+        gatewayModel = resultModel(new String[] {"GATEWAY", "STATUS", "RTT (ms)",
+                "RTT CHANGE", "LAST CHECKED", "METHOD"});
+        JTable table = resultTable(gatewayModel,
+                new int[] {150, 130, 100, 120, 150, 200});
+        table.getColumnModel().getColumn(1).setCellRenderer(new DiagnosticStatusRenderer());
+
+        JScrollPane scroll = new JScrollPane(table);
+        styleScrollPane(scroll);
+        JPanel card = cardPanel();
+        card.setLayout(new BorderLayout());
+        card.setBorder(new EmptyBorder(13, 13, 13, 13));
+        card.add(scroll, BorderLayout.CENTER);
+
+        detect.addActionListener(e -> {
+            detect.setEnabled(false);
+            runBackground(() -> {
+                List<String> found = detectGateways();
+                SwingUtilities.invokeLater(() -> {
+                    if (found.isEmpty()) {
+                        showMessage("No default gateway was detected on this computer.");
+                    } else {
+                        gatewayInput.setText(found.get(0));
+                        gatewaySummary.setText("Detected gateway: " + String.join(", ", found));
+                    }
+                });
+            }, () -> detect.setEnabled(true));
+        });
+
+        check.addActionListener(e -> {
+            String ip = gatewayInput.getText().trim();
+            if (!validIpv4(ip)) {
+                showMessage("Enter a valid IPv4 gateway address.");
+                return;
+            }
+            check.setEnabled(false);
+            runBackground(() -> checkGateway(ip), () -> check.setEnabled(true));
+        });
+
+        gatewayMonitorButton.addActionListener(e -> toggleGatewayMonitor());
+
+        page.add(top, BorderLayout.NORTH);
+        page.add(card, BorderLayout.CENTER);
+        return page;
+    }
+
+    static class DiagnosticStatusRenderer extends DefaultTableCellRenderer {
+        @Override
+        public Component getTableCellRendererComponent(JTable table, Object value,
+                boolean selected, boolean focus, int row, int column) {
+            JLabel label = (JLabel) super.getTableCellRendererComponent(
+                    table, value, selected, focus, row, column);
+            label.setHorizontalAlignment(SwingConstants.CENTER);
+            label.setFont(new Font(regular.getFamily(), Font.BOLD, 10));
+            if (!selected) {
+                label.setBackground(CARD);
+                String status = String.valueOf(value).toUpperCase();
+                label.setForeground(status.contains("FAIL") || status.equals("DOWN")
+                        || status.equals("CLOSED") || status.equals("UNREACHABLE")
+                        ? RED : status.contains("WARN") || status.equals("FILTERED")
+                        || status.equals("NO PTR") ? AMBER : GREEN);
+            }
+            return label;
+        }
+    }
+
+    // ---------------- PHASE 3 DIAGNOSTIC ENGINE ----------------
+
+    static final class ParsedTarget {
+        final String host;
+        final int port;
+
+        ParsedTarget(String host, int port) {
+            this.host = host;
+            this.port = port;
+        }
+    }
+
+    private static double elapsedMs(long startNanos) {
+        return (System.nanoTime() - startNanos) / 1_000_000.0;
+    }
+
+    private static String formatMs(double millis) {
+        return String.format("%.1f", millis);
+    }
+
+    private static void recordDiagnostic(DiagnosticResult result) {
+        diagnosticHistory.add(result);
+        while (diagnosticHistory.size() > MAX_DIAGNOSTIC_HISTORY) diagnosticHistory.poll();
+        if (diagnosticHistoryModel != null) {
+            SwingUtilities.invokeLater(() -> {
+                diagnosticHistoryModel.addRow(result.row());
+                while (diagnosticHistoryModel.getRowCount() > MAX_DIAGNOSTIC_HISTORY) {
+                    diagnosticHistoryModel.removeRow(0);
+                }
+            });
+        }
+    }
+
+    private static int firstOpenPort(String host, int[] ports, int timeoutMs) {
+        for (int port : ports) {
+            try (Socket socket = new Socket()) {
+                socket.connect(new InetSocketAddress(host, port), timeoutMs);
+                return port;
+            } catch (IOException ignored) {
+                // Try the next observed service port.
+            }
+        }
+        return -1;
+    }
+
+    private static DiagnosticResult testConnectivity(String target) {
+        long begin = System.nanoTime();
+        String status = "UNREACHABLE";
+        String detail = "No ICMP reply and no tested TCP port accepted a connection";
+        String suggestion = "Check the address, routing, and firewall rules";
+
+        try {
+            InetAddress address = InetAddress.getByName(target);
+            boolean icmpReply = address.isReachable(CONNECTIVITY_TIMEOUT_MS);
+            if (icmpReply) {
+                status = "REACHABLE";
+                detail = "ICMP echo reply received from " + address.getHostAddress();
+                suggestion = "Host is responding on the network";
+            } else {
+                int openPort = firstOpenPort(target, DISCOVERY_PORTS, CONNECTIVITY_TIMEOUT_MS);
+                if (openPort > 0) {
+                    status = "REACHABLE";
+                    detail = "ICMP blocked; TCP port " + openPort + " accepted a connection";
+                    suggestion = "Ping may be filtered; TCP connectivity is working";
+                } else {
+                    status = "FILTERED";
+                    detail = "No ICMP reply and no tested TCP port answered";
+                    suggestion = "Host may be offline or its traffic may be filtered";
+                }
+            }
+        } catch (UnknownHostException e) {
+            status = "DNS FAIL";
+            detail = "Could not resolve the target name";
+            suggestion = "Check the hostname or the configured DNS server";
+        } catch (IOException e) {
+            status = "ERROR";
+            detail = e.getClass().getSimpleName() + ": " + e.getMessage();
+            suggestion = "Check the target and try again";
+        }
+
+        DiagnosticResult result = new DiagnosticResult("CONNECTIVITY", target, status,
+                elapsedMs(begin), detail, suggestion);
+        addTableRow(connectivityModel, new Object[] {result.time, result.target, result.status,
+                formatMs(result.responseMs), result.detail, result.suggestion});
+        recordDiagnostic(result);
+        return result;
+    }
+
+    private static DiagnosticResult resolveDns(String query, boolean reverse) {
+        long begin = System.nanoTime();
+        String status = "DNS FAIL";
+        String resolved = "—";
+        String detail = "Name resolution failed";
+        String suggestion = "Check the query, hosts file and configured DNS server";
+
+        try {
+            if (reverse) {
+                if (!validIpv4(query) && !query.contains(":")) {
+                    throw new IllegalArgumentException("Reverse lookup needs an IP address");
+                }
+                InetAddress address = InetAddress.getByName(query);
+                String name = address.getHostName();
+                resolved = name == null || name.trim().isEmpty() ? "—" : name;
+                if ("—".equals(resolved) || resolved.equals(query)) {
+                    status = "NO PTR";
+                    detail = "No reverse DNS name was returned";
+                    suggestion = "A PTR record may not be configured for this address";
+                } else {
+                    status = "OK";
+                    detail = "Reverse name resolved";
+                    suggestion = "PTR record answered successfully";
+                }
+            } else {
+                InetAddress[] addresses = InetAddress.getAllByName(query);
+                StringJoiner joiner = new StringJoiner(", ");
+                for (InetAddress address : addresses) joiner.add(address.getHostAddress());
+                resolved = joiner.toString();
+                status = "OK";
+                detail = addresses.length + " address(es) returned";
+                suggestion = "Name resolved by DNS or the local hosts file";
+            }
+        } catch (IllegalArgumentException e) {
+            status = "INVALID";
+            detail = e.getMessage();
+            suggestion = "Enter a domain name, or an IP address for reverse lookup";
+        } catch (UnknownHostException e) {
+            status = "DNS FAIL";
+            detail = "No address was returned for " + query;
+            suggestion = "Check spelling or try another DNS resolver";
+        }
+
+        DiagnosticResult result = new DiagnosticResult("DNS", query, status,
+                elapsedMs(begin), detail, suggestion);
+        addTableRow(dnsModel, new Object[] {result.time, result.target, resolved,
+                formatMs(result.responseMs), result.status, result.detail});
+        recordDiagnostic(result);
+        return result;
+    }
+
+    private static boolean validHost(String host) {
+        if (host == null || host.trim().isEmpty()) return false;
+        return validIpv4(host) || host.matches("[A-Za-z0-9.-]+");
+    }
+
+    private static ParsedTarget readPortTarget() {
+        if (!portAuthorized.isSelected()) {
+            showMessage("Confirm that you are authorized to test this target first.");
+            return null;
+        }
+        String host = portHost.getText().trim();
+        if (!validHost(host)) {
+            showMessage("Enter a valid hostname or IPv4 address.");
+            return null;
+        }
+        int port;
+        try {
+            port = Integer.parseInt(portNumber.getText().trim());
+        } catch (NumberFormatException e) {
+            showMessage("Port must be a number between 1 and 65535.");
+            return null;
+        }
+        if (port < 1 || port > 65535) {
+            showMessage("Port must be between 1 and 65535.");
+            return null;
+        }
+        return new ParsedTarget(host, port);
+    }
+
+    private static DiagnosticResult checkPort(String host, int port, MonitoredPort entry) {
+        long begin = System.nanoTime();
+        String status;
+        String detail;
+        String suggestion;
+
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress(host, port), PORT_TIMEOUT_MS);
+            status = "OPEN";
+            detail = "TCP connection accepted";
+            suggestion = port == TCP_PORT
+                    ? "NetWatch registration port is listening"
+                    : "A service accepted a connection on this port";
+        } catch (SocketTimeoutException e) {
+            status = "FILTERED";
+            detail = "Connection attempt timed out";
+            suggestion = "A firewall may be dropping traffic to this port";
+        } catch (UnknownHostException e) {
+            status = "DNS FAIL";
+            detail = "Could not resolve " + host;
+            suggestion = "Check the hostname or DNS settings";
+        } catch (IOException e) {
+            status = "CLOSED";
+            detail = e.getClass().getSimpleName() + ": " + e.getMessage();
+            suggestion = "No service accepted a connection on this port";
+        }
+
+        double millis = elapsedMs(begin);
+        DiagnosticResult result = new DiagnosticResult("PORT", host + ":" + port, status,
+                millis, detail, suggestion);
+
+        if (entry != null) {
+            entry.status = status;
+            entry.responseTime = millis;
+            entry.lastChecked = LocalTime.now().format(CLOCK);
+            SwingUtilities.invokeLater(() -> updatePortRow(entry));
+        }
+
+        recordDiagnostic(result);
+        return result;
+    }
+
+    private static void addMonitoredPort() {
+        ParsedTarget target = readPortTarget();
+        if (target == null) return;
+
+        for (MonitoredPort entry : monitoredPorts.values()) {
+            if (entry.host.equals(target.host) && entry.port == target.port) {
+                showMessage("That host and port are already being watched.");
+                return;
+            }
+        }
+
+        int id = portCounter.incrementAndGet();
+        MonitoredPort entry = new MonitoredPort(id, target.host, target.port);
+        monitoredPorts.put(id, entry);
+        addTableRow(portModel, new Object[] {id, target.host, target.port,
+                "CHECKING", "—", "Queued"});
+
+        ScheduledFuture<?> task = diagnosticExecutor.scheduleAtFixedRate(() -> {
+            if (shuttingDown.get() == 0) checkPort(entry.host, entry.port, entry);
+        }, 0, MONITOR_INTERVAL_SECONDS, TimeUnit.SECONDS);
+        entry.task = task;
+        log("PORT WATCH ADDED: " + target.host + ":" + target.port);
+    }
+
+    private static void updatePortRow(MonitoredPort entry) {
+        if (portModel == null) return;
+        for (int i = 0; i < portModel.getRowCount(); i++) {
+            Object value = portModel.getValueAt(i, 0);
+            if (value instanceof Number && ((Number) value).intValue() == entry.id) {
+                portModel.setValueAt(entry.status, i, 3);
+                portModel.setValueAt(formatMs(entry.responseTime), i, 4);
+                portModel.setValueAt(entry.lastChecked, i, 5);
+                return;
+            }
+        }
+    }
+
+    private static void removeMonitoredPort(JTable table) {
+        int selected = table.getSelectedRow();
+        if (selected < 0) {
+            showMessage("Select a watched port to remove.");
+            return;
+        }
+        int row = table.convertRowIndexToModel(selected);
+        int id = ((Number) portModel.getValueAt(row, 0)).intValue();
+        MonitoredPort removed = monitoredPorts.remove(id);
+        if (removed != null && removed.task != null) removed.task.cancel(true);
+        portModel.removeRow(row);
+        log("PORT WATCH REMOVED: ID " + id);
+    }
+
+    private static boolean validWebsiteUrl(String url) {
+        if (url == null || url.trim().isEmpty()) return false;
+        try {
+            URI uri = URI.create(url.trim());
+            String scheme = uri.getScheme();
+            return scheme != null
+                    && (scheme.equalsIgnoreCase("http") || scheme.equalsIgnoreCase("https"))
+                    && uri.getHost() != null
+                    && !uri.getHost().trim().isEmpty();
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
+    private static DiagnosticResult checkWebsite(MonitoredWebsite site) {
+        long begin = System.nanoTime();
+        String status;
+        String detail;
+        String suggestion;
+        HttpURLConnection connection = null;
+
+        try {
+            connection = (HttpURLConnection) URI.create(site.url).toURL().openConnection();
+            connection.setRequestMethod(site.method);
+            connection.setConnectTimeout(WEB_TIMEOUT_MS);
+            connection.setReadTimeout(WEB_TIMEOUT_MS);
+            connection.setInstanceFollowRedirects(true);
+
+            int code = connection.getResponseCode();
+            site.statusCode = code;
+            site.available = code >= 200 && code < 400;
+            if (site.available) {
+                status = "AVAILABLE";
+                detail = "HTTP " + code + " " + connection.getResponseMessage();
+                suggestion = "Endpoint responded successfully";
+                site.failures = 0;
+            } else {
+                status = "HTTP ERROR";
+                detail = "HTTP " + code + " " + connection.getResponseMessage();
+                suggestion = code >= 500
+                        ? "Server-side error reported by the remote service"
+                        : "Check the path, authentication and request method";
+                site.failures++;
+            }
+        } catch (Exception e) {
+            status = "UNREACHABLE";
+            detail = e.getClass().getSimpleName() + ": " + e.getMessage();
+            suggestion = "Check the URL, DNS, firewall or proxy settings";
+            site.statusCode = 0;
+            site.available = false;
+            site.failures++;
+        } finally {
+            if (connection != null) connection.disconnect();
+        }
+
+        double millis = elapsedMs(begin);
+        site.responseTime = millis;
+        site.lastChecked = LocalTime.now().format(CLOCK);
+        site.detail = detail;
+
+        if (site.id > 0) {
+            SwingUtilities.invokeLater(() -> updateWebsiteRow(site));
+            if (!site.available && site.failures == REPEATED_FAILURE_LIMIT) {
+                log("ALERT  •  WEBSITE FAILURES  •  " + site.url
+                        + "  •  " + REPEATED_FAILURE_LIMIT + " consecutive checks");
+            }
+        }
+
+        DiagnosticResult result = new DiagnosticResult("WEB", site.url, status,
+                millis, detail, suggestion);
+        recordDiagnostic(result);
+        return result;
+    }
+
+    private static void addMonitoredWebsite() {
+        String url = websiteUrl.getText().trim();
+        if (!validWebsiteUrl(url)) {
+            showMessage("Enter a full URL beginning with http:// or https://");
+            return;
+        }
+        if (!websiteAuthorized.isSelected()) {
+            showMessage("Confirm that you are authorized to monitor this target.");
+            return;
+        }
+        String method = String.valueOf(websiteMethod.getSelectedItem());
+
+        for (MonitoredWebsite site : monitoredWebsites.values()) {
+            if (site.url.equals(url) && site.method.equals(method)) {
+                showMessage("That URL and method are already being watched.");
+                return;
+            }
+        }
+
+        int id = websiteCounter.incrementAndGet();
+        MonitoredWebsite site = new MonitoredWebsite(id, url, method);
+        monitoredWebsites.put(id, site);
+        addTableRow(websiteModel, new Object[] {id, url, method, "CHECKING",
+                "—", "—", 0, "Queued", "Not checked yet"});
+
+        ScheduledFuture<?> task = diagnosticExecutor.scheduleAtFixedRate(() -> {
+            if (shuttingDown.get() == 0) checkWebsite(site);
+        }, 0, MONITOR_INTERVAL_SECONDS, TimeUnit.SECONDS);
+        site.task = task;
+        log("WEBSITE WATCH ADDED: " + method + " " + url);
+    }
+
+    private static void updateWebsiteRow(MonitoredWebsite site) {
+        if (websiteModel == null) return;
+        for (int i = 0; i < websiteModel.getRowCount(); i++) {
+            Object value = websiteModel.getValueAt(i, 0);
+            if (value instanceof Number && ((Number) value).intValue() == site.id) {
+                String availability = site.statusCode > 0
+                        ? (site.available ? "AVAILABLE" : "HTTP ERROR") : "UNREACHABLE";
+                websiteModel.setValueAt(availability, i, 3);
+                websiteModel.setValueAt(site.statusCode > 0 ? site.statusCode : "—", i, 4);
+                websiteModel.setValueAt(formatMs(site.responseTime), i, 5);
+                websiteModel.setValueAt(site.failures, i, 6);
+                websiteModel.setValueAt(site.lastChecked, i, 7);
+                websiteModel.setValueAt(site.detail, i, 8);
+                return;
+            }
+        }
+    }
+
+    private static void removeMonitoredWebsite(JTable table) {
+        int selected = table.getSelectedRow();
+        if (selected < 0) {
+            showMessage("Select a watched website to remove.");
+            return;
+        }
+        int row = table.convertRowIndexToModel(selected);
+        int id = ((Number) websiteModel.getValueAt(row, 0)).intValue();
+        MonitoredWebsite removed = monitoredWebsites.remove(id);
+        if (removed != null && removed.task != null) removed.task.cancel(true);
+        websiteModel.removeRow(row);
+        log("WEBSITE WATCH REMOVED: ID " + id);
+    }
+
+    private static DiagnosticResult checkGateway(String ip) {
+        GatewayStatus state = gatewayStatuses.computeIfAbsent(ip, GatewayStatus::new);
+        double previous = state.responseTime;
+        long begin = System.nanoTime();
+
+        boolean icmpReply = false;
+        try {
+            icmpReply = InetAddress.getByName(ip).isReachable(GATEWAY_TIMEOUT_MS);
+        } catch (Exception ignored) {
+            // A gateway may block ICMP; the TCP fallback below still gives a real result.
+        }
+
+        int openPort = -1;
+        if (!icmpReply) {
+            openPort = firstOpenPort(ip, DISCOVERY_PORTS, GATEWAY_TIMEOUT_MS);
+        }
+
+        String status = icmpReply || openPort > 0 ? "REACHABLE" : "UNREACHABLE";
+        String detail = icmpReply ? "ICMP echo reply received"
+                : openPort > 0 ? "ICMP blocked; TCP port " + openPort + " answered"
+                : "No ICMP reply and no tested TCP port answered";
+        String suggestion = status.equals("REACHABLE")
+                ? "Gateway is responding on the local network"
+                : "Check the gateway address, link and local firewall";
+
+        double millis = elapsedMs(begin);
+        state.status = status;
+        state.responseTime = millis;
+        state.delta = previous > 0 ? String.format("%+.1f ms", millis - previous) : "—";
+        state.lastChecked = LocalTime.now().format(CLOCK);
+
+        SwingUtilities.invokeLater(() -> {
+            updateGatewayRow(state);
+            if (gatewaySummary != null) {
+                gatewaySummary.setText("Gateway " + ip + " — " + status
+                        + " — " + formatMs(millis) + " ms — RTT change " + state.delta);
+            }
+        });
+
+        DiagnosticResult result = new DiagnosticResult("GATEWAY", ip, status,
+                millis, detail, suggestion);
+        recordDiagnostic(result);
+        return result;
+    }
+
+    private static void updateGatewayRow(GatewayStatus state) {
+        if (gatewayModel == null) return;
+        for (int i = 0; i < gatewayModel.getRowCount(); i++) {
+            if (state.ip.equals(gatewayModel.getValueAt(i, 0))) {
+                gatewayModel.setValueAt(state.status, i, 1);
+                gatewayModel.setValueAt(formatMs(state.responseTime), i, 2);
+                gatewayModel.setValueAt(state.delta, i, 3);
+                gatewayModel.setValueAt(state.lastChecked, i, 4);
+                gatewayModel.setValueAt("ICMP + TCP fallback", i, 5);
+                return;
+            }
+        }
+        gatewayModel.addRow(new Object[] {state.ip, state.status,
+                formatMs(state.responseTime), state.delta, state.lastChecked,
+                "ICMP + TCP fallback"});
+    }
+
+    private static void toggleGatewayMonitor() {
+        if (gatewayMonitorTask != null && !gatewayMonitorTask.isDone()) {
+            gatewayMonitorTask.cancel(true);
+            gatewayMonitorTask = null;
+            gatewayMonitorButton.setText("START MONITOR");
+            gatewaySummary.setText("Gateway monitoring stopped.");
+            log("Gateway monitoring stopped");
+            return;
+        }
+
+        String ip = gatewayInput.getText().trim();
+        if (!validIpv4(ip)) {
+            showMessage("Enter a valid IPv4 gateway address before starting monitoring.");
+            return;
+        }
+
+        GatewayStatus state = gatewayStatuses.computeIfAbsent(ip, GatewayStatus::new);
+        SwingUtilities.invokeLater(() -> updateGatewayRow(state));
+
+        gatewayMonitorTask = diagnosticExecutor.scheduleAtFixedRate(() -> {
+            if (shuttingDown.get() == 0) checkGateway(ip);
+        }, 0, MONITOR_INTERVAL_SECONDS, TimeUnit.SECONDS);
+        gatewayMonitorButton.setText("STOP MONITOR");
+        gatewaySummary.setText("Monitoring gateway " + ip
+                + " every " + MONITOR_INTERVAL_SECONDS + " seconds.");
+        log("Gateway monitoring started for " + ip);
+    }
+
+    // ---------------- ANALYTICS ----------------
+
+    private static JPanel createAnalyticsPanel() {
+        JPanel page = pagePanel();
+        page.setLayout(new BorderLayout(0, 12));
+        JPanel heading = new JPanel();
+        heading.setOpaque(false);
+        heading.setLayout(new BoxLayout(heading, BoxLayout.Y_AXIS));
+        heading.add(sectionTitle("Live network analytics"));
+        heading.add(Box.createVerticalStrut(4));
+        heading.add(smallText("Trends and device performance calculated from incoming heartbeats"));
+
+        JPanel grid = new JPanel(new GridLayout(2, 2, 14, 14));
+        grid.setOpaque(false);
+        lossChart = new ChartPanel("PACKET LOSS", "LOSS RATE  •  %", 100, RED, false);
+        jitterChart = new ChartPanel("HEARTBEAT JITTER", "VARIATION  •  ms", 200, AMBER, false);
+        healthChart = new ChartPanel("NETWORK HEALTH", "HEALTH SCORE  •  /100", 100, GREEN, false);
+        deviceChart = new ChartPanel("DEVICE HEALTH COMPARISON", "HEALTH SCORE  •  %", 100, PURPLE, true);
+        grid.add(lossChart);
+        grid.add(jitterChart);
+        grid.add(healthChart);
+        grid.add(deviceChart);
+        page.add(heading, BorderLayout.NORTH);
+        page.add(grid, BorderLayout.CENTER);
+        return page;
+    }
+
+    static class ChartPanel extends JPanel {
+        private final String title, subtitle;
+        private final int max;
+        private final Color lineColor;
+        private final boolean barChart;
+        private final List<Double> values = new ArrayList<>();
+        private final Map<String, Integer> bars = new LinkedHashMap<>();
+
+        ChartPanel(String title, String subtitle, int max, Color color, boolean barChart) {
+            this.title = title;
+            this.subtitle = subtitle;
+            this.max = max;
+            this.lineColor = color;
+            this.barChart = barChart;
+            setOpaque(false);
+        }
+
+        synchronized void addValue(double value) {
+            values.add(Math.max(0, Math.min(max, value)));
+            if (values.size() > 40) values.remove(0);
+            repaint();
+        }
+
+        synchronized void setBars(Map<String, Integer> data) {
+            bars.clear();
+            bars.putAll(data);
+            repaint();
+        }
+
+        @Override
+        protected synchronized void paintComponent(Graphics graphics) {
+            super.paintComponent(graphics);
+            Graphics2D g = (Graphics2D) graphics.create();
+            g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+            int w = getWidth(), h = getHeight();
+            g.setColor(CARD);
+            g.fillRoundRect(0, 0, w, h, 20, 20);
+            g.setColor(GRID);
+            g.drawRoundRect(0, 0, w - 1, h - 1, 20, 20);
+
+            g.setFont(new Font(regular.getFamily(), Font.BOLD, 13));
+            g.setColor(TEXT);
+            g.drawString(title, 19, 27);
+            g.setFont(new Font(regular.getFamily(), Font.BOLD, 9));
+            g.setColor(MUTED);
+            g.drawString(subtitle, 19, 44);
+
+            int left = 49, right = w - 20, top = 65, bottom = h - 35;
+            if (right <= left || bottom <= top) { g.dispose(); return; }
+            g.setFont(new Font(regular.getFamily(), Font.PLAIN, 9));
+            for (int i = 0; i <= 4; i++) {
+                int y = top + (bottom - top) * i / 4;
+                g.setColor(GRID);
+                g.drawLine(left, y, right, y);
+                g.setColor(MUTED);
+                g.drawString(String.valueOf(max - max * i / 4), 18, y + 3);
+            }
+            if (barChart) drawBars(g, left, right, top, bottom);
+            else drawLine(g, left, right, top, bottom);
+            g.dispose();
+        }
+
+        private void drawLine(Graphics2D g, int left, int right, int top, int bottom) {
+            if (values.isEmpty()) {
+                g.setColor(MUTED);
+                g.setFont(regular);
+                g.drawString("Waiting for monitoring data...", left + 12, top + 30);
+                return;
+            }
+            int px = -1, py = -1;
+            int width = right - left, height = bottom - top;
+            for (int i = 0; i < values.size(); i++) {
+                int x = values.size() == 1 ? right : left + i * width / (values.size() - 1);
+                int y = bottom - (int)(values.get(i) / max * height);
+                if (px >= 0) {
+                    g.setStroke(new BasicStroke(2.5f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                    g.setColor(lineColor);
+                    g.drawLine(px, py, x, y);
+                }
+                g.setColor(new Color(lineColor.getRed(), lineColor.getGreen(), lineColor.getBlue(), 35));
+                g.fillOval(x - 6, y - 6, 12, 12);
+                g.setColor(lineColor);
+                g.fillOval(x - 3, y - 3, 6, 6);
+                px = x; py = y;
+            }
+            double latest = values.get(values.size() - 1);
+            g.setFont(new Font(regular.getFamily(), Font.BOLD, 10));
+            g.setColor(lineColor);
+            g.drawString(String.format("LATEST  %.2f", latest), right - 100, 56);
+            g.setColor(MUTED);
+            g.setFont(new Font(regular.getFamily(), Font.PLAIN, 9));
+            g.drawString("OLDER", left, bottom + 20);
+            g.drawString("NOW", right - 20, bottom + 20);
+        }
+
+        private void drawBars(Graphics2D g, int left, int right, int top, int bottom) {
+            if (bars.isEmpty()) {
+                g.setColor(MUTED);
+                g.setFont(regular);
+                g.drawString("Waiting for registered devices...", left + 12, top + 30);
+                return;
+            }
+            int slot = Math.max(1, (right - left) / bars.size());
+            int barWidth = Math.min(42, Math.max(13, slot / 2));
+            int index = 0;
+            Color[] palette = {PURPLE, PINK, BLUE, MINT, AMBER};
+            for (Map.Entry<String, Integer> entry : bars.entrySet()) {
+                int value = Math.max(0, Math.min(100, entry.getValue()));
+                int barHeight = (int)((bottom - top) * value / 100.0);
+                int x = left + index * slot + (slot - barWidth) / 2;
+                int y = bottom - barHeight;
+                Color shade = palette[index % palette.length];
+                g.setColor(new Color(shade.getRed(), shade.getGreen(), shade.getBlue(), 45));
+                g.fillRoundRect(x, top, barWidth, bottom - top, 10, 10);
+                g.setColor(shade);
+                g.fillRoundRect(x, y, barWidth, barHeight, 10, 10);
+                g.setFont(new Font(regular.getFamily(), Font.BOLD, 9));
+                g.setColor(TEXT);
+                g.drawString(value + "%", x - 3, Math.max(top + 10, y - 5));
+                String label = entry.getKey();
+                if (label.length() > 8) label = label.substring(0, 7) + "…";
+                g.setFont(new Font(regular.getFamily(), Font.PLAIN, 9));
+                g.setColor(MUTED);
+                g.drawString(label, x - 5, bottom + 18);
+                index++;
+            }
+        }
+    }
+
+    // ---------------- SERVER AVAILABILITY ----------------
+
+    private static JPanel createAvailabilityPanel() {
+        JPanel page = pagePanel();
+        page.setLayout(new BorderLayout(0, 14));
+        JPanel heading = new JPanel();
+        heading.setOpaque(false);
+        heading.setLayout(new BoxLayout(heading, BoxLayout.Y_AXIS));
+        heading.add(sectionTitle("Server availability"));
+        heading.add(Box.createVerticalStrut(4));
+        heading.add(smallText("Check whether a host and TCP port are reachable"));
+
+        JButton add = actionButton("+  ADD SERVER");
+        JButton remove = actionButton("REMOVE SELECTED");
+        JButton refresh = actionButton("↻  CHECK NOW");
+        add.addActionListener(e -> showAddServerDialog());
+        remove.addActionListener(e -> removeSelectedServer());
+        refresh.addActionListener(e -> checkAllServersNow());
+        JPanel actions = new JPanel(new FlowLayout(FlowLayout.LEFT, 9, 0));
+        actions.setOpaque(false);
+        actions.add(add); actions.add(remove); actions.add(refresh);
+
+        JPanel top = new JPanel(new BorderLayout(0, 13));
+        top.setOpaque(false);
+        top.add(heading, BorderLayout.NORTH);
+        top.add(actions, BorderLayout.SOUTH);
+
+        String[] columns = {"ID", "SERVER NAME", "HOST / IP", "PORT",
+                "STATUS", "RESPONSE TIME (ms)", "LAST CHECKED"};
+        serverModel = new DefaultTableModel(columns, 0) {
+            @Override public boolean isCellEditable(int row, int col) { return false; }
+        };
+        serverTable = new JTable(serverModel);
+        styleTable(serverTable);
+        serverTable.getColumnModel().getColumn(4).setCellRenderer(new StatusRenderer());
+        int[] widths = {55, 160, 190, 75, 105, 165, 140};
+        for (int i = 0; i < widths.length; i++)
+            serverTable.getColumnModel().getColumn(i).setPreferredWidth(widths[i]);
+
+        JScrollPane scroll = new JScrollPane(serverTable);
+        styleScrollPane(scroll);
+        JPanel tableCard = cardPanel();
+        tableCard.setLayout(new BorderLayout());
+        tableCard.setBorder(new EmptyBorder(15, 15, 15, 15));
+        tableCard.add(scroll, BorderLayout.CENTER);
+        page.add(top, BorderLayout.NORTH);
+        page.add(tableCard, BorderLayout.CENTER);
+        return page;
+    }
+
+    private static JButton actionButton(String text) {
+        JButton button = new JButton(text);
+        button.setFont(new Font(regular.getFamily(), Font.BOLD, 11));
+        button.setForeground(Color.WHITE);
+        button.setBackground(PURPLE);
+        button.setFocusPainted(false);
+        button.setBorder(new EmptyBorder(10, 16, 10, 16));
+        button.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+        button.setOpaque(true);
+        Color normal = PURPLE;
+        button.addMouseListener(new MouseAdapter() {
+            public void mouseEntered(MouseEvent e) { button.setBackground(new Color(130, 91, 192)); }
+            public void mouseExited(MouseEvent e) { button.setBackground(normal); }
+        });
+        return button;
+    }
+
+    private static void showAddServerDialog() {
+        JTextField name = new JTextField(16);
+        JTextField host = new JTextField(16);
+        JTextField port = new JTextField(16);
+        JPanel form = new JPanel(new GridLayout(3, 2, 9, 10));
+        form.setBorder(new EmptyBorder(10, 10, 10, 10));
+        form.add(new JLabel("Server name")); form.add(name);
+        form.add(new JLabel("Host / IP address")); form.add(host);
+        form.add(new JLabel("TCP port")); form.add(port);
+        int result = JOptionPane.showConfirmDialog(frame, form,
+                "Add server to monitoring", JOptionPane.OK_CANCEL_OPTION);
+        if (result != JOptionPane.OK_OPTION) return;
+        String serverName = name.getText().trim();
+        String address = host.getText().trim();
+        if (serverName.isEmpty() || address.isEmpty() || port.getText().trim().isEmpty()) {
+            showMessage("Please fill in all fields."); return;
+        }
+        try {
+            int portNumber = Integer.parseInt(port.getText().trim());
+            if (portNumber < 1 || portNumber > 65535) {
+                showMessage("Port must be between 1 and 65535."); return;
+            }
+            addMonitoredServer(serverName, address, portNumber);
+        } catch (NumberFormatException ex) {
+            showMessage("Enter a valid numeric port.");
+        }
+    }
+
+    private static void addMonitoredServer(String name, String ip, int port) {
+        int id = serverCounter.incrementAndGet();
+        MonitoredServer server = new MonitoredServer(id, name, ip, port);
+        monitoredServers.put(id, server);
+        server.task = availabilityExecutor.scheduleWithFixedDelay(
+                () -> checkServerAvailability(server), 0, 5, TimeUnit.SECONDS);
+        log("SERVER ADDED: " + name + " (" + ip + ":" + port + ")");
+        updateServerTable();
+    }
+
+    private static void checkServerAvailability(MonitoredServer server) {
+        long start = System.nanoTime();
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress(server.ip, server.port), 2000);
+            server.responseTime = (System.nanoTime() - start) / 1_000_000.0;
+            server.status = "ONLINE";
+        } catch (IOException ex) {
+            server.status = "OFFLINE";
+            server.responseTime = 0;
+        }
+        server.lastChecked = LocalTime.now().format(CLOCK);
+        updateServerTable();
+    }
+
+    private static void removeSelectedServer() {
+        int selected = serverTable.getSelectedRow();
+        if (selected < 0) { showMessage("Select a server from the table first."); return; }
+        int row = serverTable.convertRowIndexToModel(selected);
+        int id = (int)serverModel.getValueAt(row, 0);
+        MonitoredServer removed = monitoredServers.remove(id);
+        if (removed != null) {
+            if (removed.task != null) removed.task.cancel(true);
+            log("SERVER REMOVED: " + removed.name);
+        }
+        updateServerTable();
+    }
+
+    private static void checkAllServersNow() {
+        for (MonitoredServer server : monitoredServers.values())
+            availabilityExecutor.execute(() -> checkServerAvailability(server));
+        log("Manual server availability check requested");
+    }
+
+    private static void updateServerTable() {
+        if (serverModel == null) return;
+        SwingUtilities.invokeLater(() -> {
+            serverModel.setRowCount(0);
+            for (MonitoredServer s : monitoredServers.values()) {
+                serverModel.addRow(new Object[] {s.id, s.name, s.ip, s.port, s.status,
+                        s.status.equals("ONLINE") ? String.format("%.2f", s.responseTime) : "—",
+                        s.lastChecked});
+            }
+        });
+    }
+
+    // ---------------- COMPONENT STYLING ----------------
+
+    private static void styleTable(JTable table) {
+        table.setRowHeight(39);
+        table.setFont(regular);
+        table.setForeground(TEXT);
+        table.setBackground(CARD);
+        table.setSelectionBackground(new Color(239, 230, 252));
+        table.setSelectionForeground(TEXT);
+        table.setGridColor(GRID);
+        table.setShowVerticalLines(false);
+        table.setShowHorizontalLines(true);
+        table.setFillsViewportHeight(true);
+        table.setIntercellSpacing(new Dimension(0, 1));
+        JTableHeader header = table.getTableHeader();
+        header.setFont(new Font(regular.getFamily(), Font.BOLD, 10));
+        header.setForeground(PURPLE);
+        header.setBackground(new Color(246, 241, 252));
+        header.setPreferredSize(new Dimension(0, 40));
+        header.setBorder(new MatteBorder(0, 0, 1, 0, GRID));
+        header.setReorderingAllowed(false);
+    }
+
+    private static void styleScrollPane(JScrollPane scroll) {
+        scroll.setBorder(new LineBorder(GRID, 1, true));
+        scroll.getViewport().setBackground(CARD);
+        scroll.setBackground(CARD);
+    }
+
+    static class StatusRenderer extends DefaultTableCellRenderer {
+        @Override
+        public Component getTableCellRendererComponent(JTable table, Object value,
+                boolean selected, boolean focus, int row, int column) {
+            JLabel label = (JLabel)super.getTableCellRendererComponent(
+                    table, value, selected, focus, row, column);
+            label.setHorizontalAlignment(SwingConstants.CENTER);
+            label.setFont(new Font(regular.getFamily(), Font.BOLD, 10));
+            if (!selected) {
+                label.setBackground(CARD);
+                String status = String.valueOf(value);
+                label.setForeground(status.equals("ONLINE") ? GREEN :
+                        status.equals("OFFLINE") ? RED : AMBER);
+            }
+            return label;
+        }
+    }
+
+    static class HealthRenderer extends DefaultTableCellRenderer {
+        @Override
+        public Component getTableCellRendererComponent(JTable table, Object value,
+                boolean selected, boolean focus, int row, int column) {
+            JLabel label = (JLabel)super.getTableCellRendererComponent(
+                    table, value, selected, focus, row, column);
+            label.setHorizontalAlignment(SwingConstants.CENTER);
+            label.setFont(new Font(regular.getFamily(), Font.BOLD, 10));
+            if (!selected) {
+                label.setBackground(CARD);
+                String status = String.valueOf(value);
+                label.setForeground(status.equals("EXCELLENT") || status.equals("GOOD") ? GREEN :
+                        status.equals("MODERATE") ? AMBER : RED);
+            }
+            return label;
+        }
+    }
+
+    static class HealthScoreRenderer extends DefaultTableCellRenderer {
+        @Override
+        public Component getTableCellRendererComponent(JTable table, Object value,
+                boolean selected, boolean focus, int row, int column) {
+            JLabel label = (JLabel) super.getTableCellRendererComponent(
+                    table, value, selected, focus, row, column);
+            label.setHorizontalAlignment(SwingConstants.CENTER);
+            label.setFont(new Font(regular.getFamily(), Font.BOLD, 10));
+            if (!selected) {
+                label.setBackground(CARD);
+                int score = 0;
+                if (value instanceof Number) score = ((Number) value).intValue();
+                label.setForeground(score >= 75 ? GREEN : score >= 50 ? AMBER : RED);
+            }
+            return label;
+        }
+    }
+
+    static class DiscoveryReachRenderer extends DefaultTableCellRenderer {
+        @Override
+        public Component getTableCellRendererComponent(JTable table, Object value,
+                boolean selected, boolean focus, int row, int column) {
+            JLabel label = (JLabel) super.getTableCellRendererComponent(
+                    table, value, selected, focus, row, column);
+            label.setFont(new Font(regular.getFamily(), Font.PLAIN, 10));
+            if (!selected) {
+                label.setBackground(CARD);
+                String text = String.valueOf(value);
+                label.setForeground(text.startsWith("ICMP") || text.startsWith("TCP")
+                        ? GREEN : AMBER);
+            }
+            return label;
+        }
+    }
+
+    private static JPanel pagePanel() {
+        JPanel panel = new JPanel();
+        panel.setBackground(BG);
+        panel.setBorder(new EmptyBorder(19, 22, 20, 22));
+        return panel;
+    }
+
+    private static JPanel cardPanel() {
+        JPanel panel = new JPanel();
+        panel.setBackground(CARD);
+        panel.setBorder(new CompoundBorder(
+                new LineBorder(new Color(235, 228, 244), 1, true),
+                new EmptyBorder(2, 2, 2, 2)));
+        panel.addMouseListener(new MouseAdapter() {
+            public void mouseEntered(MouseEvent e) { panel.setBackground(CARD_HOVER); panel.repaint(); }
+            public void mouseExited(MouseEvent e) { panel.setBackground(CARD); panel.repaint(); }
+        });
+        return panel;
+    }
+
+    private static JLabel sectionTitle(String text) {
+        JLabel label = new JLabel(text);
+        label.setFont(new Font(regular.getFamily(), Font.BOLD, 19));
+        label.setForeground(TEXT);
+        return label;
+    }
+
+    private static JLabel sectionTitleSmall(String text) {
+        JLabel label = new JLabel(text);
+        label.setFont(new Font(regular.getFamily(), Font.BOLD, 10));
+        label.setForeground(PURPLE);
+        return label;
+    }
+
+    private static JLabel smallText(String text) {
+        JLabel label = new JLabel(text);
+        label.setFont(new Font(regular.getFamily(), Font.PLAIN, 11));
+        label.setForeground(MUTED);
+        return label;
+    }
+
+    private static void showMessage(String message) {
+        JOptionPane.showMessageDialog(frame, message, "NetWatch", JOptionPane.INFORMATION_MESSAGE);
+    }
+
+    // ---------------- TCP REGISTRATION SERVER ----------------
+
+    private static void startTCPServer() {
+        Thread thread = new Thread(() -> {
+            try (ServerSocket serverSocket = new ServerSocket(TCP_PORT)) {
+                tcpServerSocket = serverSocket;
+                log("TCP registration listening on port " + TCP_PORT);
+                while (shuttingDown.get() == 0) {
+                    Socket client = serverSocket.accept();
+                    Thread worker = new Thread(() -> registerDevice(client));
+                    worker.setDaemon(true);
+                    worker.start();
+                }
+            } catch (IOException ex) {
+                if (shuttingDown.get() == 0) log("TCP SERVER ERROR: " + ex.getMessage());
+            }
+        }, "NetWatch-TCP-Server");
+        thread.setDaemon(true);
+        thread.start();
+    }
+
+    /** Removes characters that could break the line-based TCP protocol or the table. */
+    private static String safeField(String value) {
+        if (value == null) return "Unknown";
+        String cleaned = value.replaceAll("[\\r\\n\\t|]", " ").trim();
+        if (cleaned.isEmpty()) return "Unknown";
+        return cleaned.length() > MAX_FIELD_LENGTH
+                ? cleaned.substring(0, MAX_FIELD_LENGTH) : cleaned;
+    }
+
+    private static void registerDevice(Socket socket) {
+        try (Socket client = socket;
+             BufferedReader input = new BufferedReader(
+                     new InputStreamReader(client.getInputStream(), StandardCharsets.UTF_8));
+             PrintWriter output = new PrintWriter(
+                     new OutputStreamWriter(client.getOutputStream(), StandardCharsets.UTF_8), true)) {
+
+            client.setSoTimeout(CLIENT_READ_TIMEOUT_MS);
+
+            String name = safeField(input.readLine());
+            String hostname = safeField(input.readLine());
+            String operatingSystem = safeField(input.readLine());
+            String architecture = safeField(input.readLine());
+            String processorText = input.readLine();
+            // Optional Phase 2 fields. Older clients simply close after five lines.
+            String macAddress = safeField(input.readLine());
+            String deviceType = safeField(input.readLine());
+
+            if ("Unknown".equals(name)) {
+                output.println("ERROR|Device name is required");
+                log("REJECTED REGISTRATION  •  missing device name from "
+                        + client.getInetAddress().getHostAddress());
+                return;
+            }
+
+            int processors = 0;
+            try {
+                processors = Integer.parseInt(processorText == null ? "" : processorText.trim());
+            } catch (NumberFormatException ignored) {
+                // Keep processor count as 0 when the client does not provide a valid value.
+            }
+            if (processors < 1 || processors > 1024) processors = 0;
+
+            int id = deviceCounter.incrementAndGet();
+            String ip = client.getInetAddress().getHostAddress();
+            devices.put(id, new DeviceInfo(id, name, ip, hostname,
+                    operatingSystem, architecture, processors, macAddress, deviceType));
+            output.println(id);
+            log("DEVICE REGISTERED  •  " + name + "  •  ID " + id + "  •  " + ip
+                    + "  •  " + operatingSystem + "  •  " + deviceType
+                    + "  •  MAC " + macAddress);
+            SwingUtilities.invokeLater(() -> {
+                updateDeviceTable();
+                updateInventoryTable();
+            });
+        } catch (IOException ex) {
+            log("DEVICE REGISTRATION ERROR: " + ex.getMessage());
+        }
+    }
+
+    // ---------------- UDP HEARTBEAT SERVER ----------------
+
+    private static void startUDPServer() {
+        Thread thread = new Thread(() -> {
+            try (DatagramSocket udp = new DatagramSocket(UDP_PORT)) {
+                udpServerSocket = udp;
+                log("UDP heartbeat listener active on port " + UDP_PORT);
+                byte[] buffer = new byte[MAX_HEARTBEAT_BYTES];
+
+                while (shuttingDown.get() == 0) {
+                    DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
+                    udp.receive(packet);
+
+                    if (packet.getLength() >= MAX_HEARTBEAT_BYTES) {
+                        log("Ignored oversized heartbeat packet");
+                        continue;
+                    }
+
+                    String message = new String(packet.getData(), 0, packet.getLength(),
+                            StandardCharsets.UTF_8).trim();
+                    String[] parts = message.split("\\|");
+                    if (parts.length < 2 || parts.length > 3) {
+                        log("Ignored malformed heartbeat packet");
+                        continue;
+                    }
+
+                    try {
+                        int id = Integer.parseInt(parts[0]);
+                        int sequence = Integer.parseInt(parts[1]);
+                        if (id <= 0 || sequence <= 0) throw new NumberFormatException();
+
+                        DeviceInfo device = devices.get(id);
+                        if (device == null) continue;
+
+                        device.processHeartbeat(sequence);
+                        checkAnomalies(device);
+
+                        byte[] ack = ("ACK|" + sequence).getBytes(StandardCharsets.UTF_8);
+                        udp.send(new DatagramPacket(
+                                ack, ack.length, packet.getAddress(), packet.getPort()));
+                    } catch (NumberFormatException ex) {
+                        log("Ignored invalid heartbeat packet");
+                    }
+                }
+            } catch (IOException ex) {
+                if (shuttingDown.get() == 0) log("UDP SERVER ERROR: " + ex.getMessage());
+            }
+        }, "NetWatch-UDP-Server");
+        thread.setDaemon(true);
+        thread.start();
+    }
+
+    // ---------------- ANOMALY DETECTION ----------------
+
+    private static void checkAnomalies(DeviceInfo d) {
+        synchronized (d) {
+            double loss = d.packetLoss();
+            int health = d.healthScore();
+            if (loss > 10 && !d.lossAlerted) {
+                log("ALERT  •  HIGH PACKET LOSS  •  " + d.name +
+                        " (" + String.format("%.1f", loss) + "%)");
+                d.lossAlerted = true;
+            } else if (loss <= 10) d.lossAlerted = false;
+
+            if (d.jitter > 100 && !d.jitterAlerted) {
+                log("ALERT  •  HIGH HEARTBEAT JITTER  •  " + d.name);
+                d.jitterAlerted = true;
+            } else if (d.jitter <= 100) d.jitterAlerted = false;
+
+            if (health < 50 && !d.healthAlerted) {
+                log("ALERT  •  POOR NETWORK HEALTH  •  " + d.name);
+                d.healthAlerted = true;
+            } else if (health >= 50) d.healthAlerted = false;
+        }
+    }
+
+    // ---------------- MONITORING AND ANIMATION ----------------
+
+    private static void startMonitoring() {
+        monitorTimer = new javax.swing.Timer(1000, e -> {
+            long now = System.currentTimeMillis();
+            for (DeviceInfo d : devices.values()) {
+                synchronized (d) {
+                    if (now - d.lastHeartbeat > HEARTBEAT_TIMEOUT_MS) {
+                        if (d.online) {
+                            d.online = false;
+                            log("DEVICE OFFLINE  •  " + d.name);
+                        }
+                        if (!d.offlineAlerted) {
+                            log("ALERT  •  DEVICE NOT RESPONDING  •  " + d.name);
+                            d.offlineAlerted = true;
+                        }
+                    }
+                }
+            }
+            updateDashboard();
+        });
+        monitorTimer.start();
+    }
+
+    private static void startAnimation() {
+        animationTimer = new javax.swing.Timer(40, e -> {
+            animationPhase += 0.10;
+            if (animationPhase > Math.PI * 200) animationPhase = 0;
+            if (headerStatus != null) {
+                boolean anyOnline = devices.values().stream().anyMatch(d -> d.online);
+                headerStatus.setText(anyOnline || devices.isEmpty()
+                        ? "●  MONITORING ACTIVE" : "●  CHECK DEVICES");
+                headerStatus.setForeground(anyOnline || devices.isEmpty() ? GREEN : AMBER);
+            }
+            if (clockLabel != null) clockLabel.setText(LocalTime.now().format(CLOCK));
+            if (headerMark != null) headerMark.repaint();
+        });
+        animationTimer.start();
+    }
+
+    // ---------------- DASHBOARD DATA REFRESH ----------------
+
+    private static void updateDashboard() {
+        updateDeviceTable();
+        updateInventoryTable();
+        int total = devices.size(), online = 0, offline = 0, healthTotal = 0, onlineCount = 0;
+        double lossTotal = 0, jitterTotal = 0;
+        Map<String, Integer> comparison = new LinkedHashMap<>();
+
+        for (DeviceInfo d : devices.values()) {
+            synchronized (d) {
+                if (d.online) { online++; onlineCount++; }
+                else offline++;
+                int score = d.healthScore();
+                healthTotal += score;
+                lossTotal += d.packetLoss();
+                jitterTotal += d.jitter;
+                comparison.put(d.name, score);
+            }
+        }
+
+        if (totalValue != null) totalValue.setText(String.valueOf(total));
+        if (onlineValue != null) onlineValue.setText(String.valueOf(online));
+        if (offlineValue != null) offlineValue.setText(String.valueOf(offline));
+        if (healthValue != null)
+            healthValue.setText(String.valueOf(onlineCount == 0 ? 0 : healthTotal / onlineCount));
+
+        long now = System.currentTimeMillis();
+        if (now - lastDashboardSample >= 1000) {
+            double avgLoss = onlineCount == 0 ? 0 : lossTotal / onlineCount;
+            double avgJitter = onlineCount == 0 ? 0 : jitterTotal / onlineCount;
+            double avgHealth = onlineCount == 0 ? 0 : (double)healthTotal / onlineCount;
+            if (lossChart != null) lossChart.addValue(avgLoss);
+            if (jitterChart != null) jitterChart.addValue(avgJitter);
+            if (healthChart != null) healthChart.addValue(avgHealth);
+            if (deviceChart != null) deviceChart.setBars(comparison);
+            lastDashboardSample = now;
+        }
+    }
+
+    private static void updateDeviceTable() {
+        if (deviceModel == null) return;
+        String filter = searchField == null ? "" : searchField.getText().trim().toLowerCase();
+        deviceModel.setRowCount(0);
+        for (DeviceInfo d : devices.values()) {
+            synchronized (d) {
+                String searchable = (d.id + " " + d.name + " " + d.ip + " "
+                        + d.hostname + " " + d.operatingSystem + " " + d.architecture).toLowerCase();
+                if (!filter.isEmpty() && !searchable.contains(filter)) continue;
+                String lastSeen = LocalTime.ofNanoOfDay(
+                        (d.lastHeartbeat % 86_400_000L) * 1_000_000L).format(CLOCK);
+                deviceModel.addRow(new Object[] {d.id, d.name, d.ip,
+                        d.hostname, d.operatingSystem, d.architecture, d.processors,
+                        d.online ? "ONLINE" : "OFFLINE", lastSeen,
+                        String.format("%.1f%%", d.packetLoss()),
+                        String.format("%.1f", d.jitter), d.healthScore(), d.healthStatus()});
+            }
+        }
+    }
+
+    private static void updateInventoryTable() {
+        if (inventoryModel == null) return;
+        String search = inventorySearch == null ? "" : inventorySearch.getText().trim().toLowerCase();
+        String status = inventoryStatusFilter == null ? "All statuses"
+                : String.valueOf(inventoryStatusFilter.getSelectedItem());
+        String type = inventoryTypeFilter == null ? "All types"
+                : String.valueOf(inventoryTypeFilter.getSelectedItem());
+
+        inventoryModel.setRowCount(0);
+        for (DeviceInfo d : devices.values()) {
+            synchronized (d) {
+                String state = d.online ? "ONLINE" : "OFFLINE";
+                if (!"All statuses".equals(status) && !status.equals(state)) continue;
+                if (!"All types".equals(type) && !type.equals(d.deviceType)) continue;
+
+                String searchable = (d.id + " " + d.name + " " + d.hostname + " " + d.ip + " "
+                        + d.macAddress + " " + d.operatingSystem + " " + d.architecture + " "
+                        + d.deviceType).toLowerCase();
+                if (!search.isEmpty() && !searchable.contains(search)) continue;
+
+                inventoryModel.addRow(new Object[] {d.id, d.name, d.hostname, d.ip,
+                        d.macAddress, d.deviceType, d.operatingSystem, d.architecture,
+                        d.processors, state, formatTimestamp(d.lastHeartbeat),
+                        d.healthScore(), String.format("%.1f%%", d.packetLoss()),
+                        String.format("%.2f", d.jitter)});
+            }
+        }
+    }
+
+    // ---------------- AUTHORIZED LOCAL NETWORK DISCOVERY ----------------
+
+    private static void startDiscovery() {
+        if (discoveryAuthorization == null || !discoveryAuthorization.isSelected()) {
+            showMessage("Confirm that you are authorized to scan this local network first.");
+            return;
+        }
+        if (discoveryWorker != null && !discoveryWorker.isDone()) return;
+
+        List<LocalSubnet> subnets = localSubnets();
+        detectedGateways = detectGateways();
+        arpCache = readArpCache();
+
+        LinkedHashSet<String> targets = new LinkedHashSet<>(detectedGateways);
+        List<String> skipped = new ArrayList<>();
+        for (LocalSubnet subnet : subnets) {
+            if (subnet.prefix < 24) {
+                skipped.add(subnet.cidr());
+                continue;
+            }
+            targets.addAll(subnet.hosts());
+        }
+        if (targets.isEmpty()) {
+            showMessage("No active IPv4 network with a /24 or smaller prefix was detected.");
+            return;
+        }
+
+        final List<String> targetList = new ArrayList<>(targets);
+        final int total = targetList.size();
+        final String skippedSummary = skipped.isEmpty() ? ""
+                : " Skipped oversized subnet(s): " + String.join(", ", skipped) + ".";
+
+        discoveryModel.setRowCount(0);
+        discoveredDevices.clear();
+        discoveryProgress.setValue(0);
+        discoveryProgress.setMaximum(Math.max(1, total));
+        discoveryScanButton.setEnabled(false);
+        discoveryCancelButton.setEnabled(true);
+        discoverySummary.setText("Checking " + total + " authorized local addresses. "
+                + "Only observed devices are listed." + skippedSummary);
+        log("Network discovery started for " + total + " authorized addresses");
+
+        discoveryWorker = new SwingWorker<Void, DiscoveredDevice>() {
+            @Override
+            protected Void doInBackground() {
+                ExecutorService pool = Executors.newFixedThreadPool(DISCOVERY_THREADS);
+                List<Future<?>> futures = new ArrayList<>();
+                for (String ip : targetList) {
+                    if (isCancelled()) break;
+                    String address = ip;
+                    futures.add(pool.submit(() -> inspectHost(address)));
+                }
+
+                int completed = 0;
+                try {
+                    for (Future<?> future : futures) {
+                        if (isCancelled()) break;
+                        try {
+                            future.get();
+                        } catch (Exception ignored) {
+                            // One host failing must not stop the rest of the scan.
+                        }
+                        completed++;
+                        setProgress(completed * 100 / Math.max(1, total));
+                    }
+                } finally {
+                    if (isCancelled()) pool.shutdownNow();
+                    else pool.shutdown();
+                }
+                return null;
+            }
+
+            private void inspectHost(String ip) {
+                if (isCancelled()) return;
+
+                boolean icmpReply = false;
+                try {
+                    icmpReply = InetAddress.getByName(ip).isReachable(DISCOVERY_ICMP_TIMEOUT_MS);
+                } catch (Exception ignored) {
+                    // An exception is not evidence that the host is offline.
+                }
+
+                List<Integer> openPorts = new ArrayList<>();
+                for (int port : DISCOVERY_PORTS) {
+                    if (isCancelled()) return;
+                    try (Socket probe = new Socket()) {
+                        probe.connect(new InetSocketAddress(ip, port), DISCOVERY_CONNECT_TIMEOUT_MS);
+                        openPorts.add(port);
+                    } catch (IOException ignored) {
+                        // Closed or filtered port - no conclusion about the host.
+                    }
+                }
+
+                boolean isGateway = detectedGateways.contains(ip);
+                boolean inArpCache = arpCache.containsKey(ip);
+                if (!icmpReply && openPorts.isEmpty() && !isGateway && !inArpCache) return;
+
+                String hostname = "Not resolved";
+                try {
+                    String resolved = InetAddress.getByName(ip).getHostName();
+                    if (resolved != null && !resolved.trim().isEmpty() && !resolved.equals(ip)) {
+                        hostname = resolved;
+                    }
+                } catch (Exception ignored) {
+                    // Keep "Not resolved"; never invent a hostname.
+                }
+
+                String reachability = icmpReply ? "ICMP reply"
+                        : openPorts.isEmpty() ? "No ICMP reply (ICMP may be blocked)"
+                        : "TCP reply only (ICMP blocked)";
+                String portsText = openPorts.isEmpty() ? "None observed" : joinPorts(openPorts);
+                String mac = inArpCache ? arpCache.get(ip) : "Unavailable";
+                String macSource = inArpCache ? "ARP cache (local)" : "Not in ARP cache";
+                String role = isGateway ? "Gateway" : "Discovered host";
+
+                String registered = registeredLabel(ip);
+                String relation;
+                if (registered != null) relation = registered;
+                else if (isGateway) relation = "Default gateway (from ipconfig)";
+                else relation = "Same local subnet (inferred)";
+
+                publish(new DiscoveredDevice(ip, hostname, mac, macSource, role,
+                        reachability, portsText, relation));
+            }
+
+            @Override
+            protected void process(List<DiscoveredDevice> chunks) {
+                for (DiscoveredDevice device : chunks) {
+                    discoveredDevices.add(device);
+                    discoveryModel.addRow(new Object[] {device.ip, device.hostname, device.mac,
+                            device.macSource, device.role, device.reachability,
+                            device.openPorts, device.relation});
+                }
+                discoverySummary.setText("Observed " + discoveredDevices.size()
+                        + " device(s) so far. " + skippedSummary);
+            }
+
+            @Override
+            protected void done() {
+                discoveryScanButton.setEnabled(true);
+                discoveryCancelButton.setEnabled(false);
+                String gatewayText = detectedGateways.isEmpty()
+                        ? "not detected" : String.join(", ", detectedGateways);
+                if (isCancelled()) {
+                    discoveryProgress.setValue(0);
+                    discoverySummary.setText("Discovery cancelled. "
+                            + discoveredDevices.size() + " device(s) observed.");
+                } else {
+                    discoveryProgress.setValue(discoveryProgress.getMaximum());
+                    discoverySummary.setText("Discovery finished: " + discoveredDevices.size()
+                            + " observed device(s). Gateway: " + gatewayText + "." + skippedSummary);
+                }
+                log("Network discovery finished: " + discoveredDevices.size() + " observed device(s)");
+            }
+        };
+
+        discoveryWorker.addPropertyChangeListener(event -> {
+            if ("progress".equals(event.getPropertyName())) {
+                discoveryProgress.setValue((Integer) event.getNewValue());
+            }
+        });
+        discoveryWorker.execute();
+    }
+
+    private static String joinPorts(List<Integer> ports) {
+        StringBuilder text = new StringBuilder();
+        for (int port : ports) {
+            if (text.length() > 0) text.append(", ");
+            text.append(port);
+        }
+        return text.toString();
+    }
+
+    private static String registeredLabel(String ip) {
+        for (DeviceInfo device : devices.values()) {
+            if (device.ip.equals(ip)) {
+                return "Registered client #" + device.id + " (" + device.name + ")";
+            }
+        }
+        return null;
+    }
+
+    private static List<LocalSubnet> localSubnets() {
+        List<LocalSubnet> result = new ArrayList<>();
+        try {
+            Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
+            while (interfaces != null && interfaces.hasMoreElements()) {
+                NetworkInterface nic = interfaces.nextElement();
+                if (!nic.isUp() || nic.isLoopback() || nic.isVirtual()) continue;
+
+                for (InterfaceAddress address : nic.getInterfaceAddresses()) {
+                    InetAddress inet = address.getAddress();
+                    if (!(inet instanceof Inet4Address) || inet.isLoopbackAddress()
+                            || inet.isLinkLocalAddress()) continue;
+
+                    short prefix = address.getNetworkPrefixLength();
+                    if (prefix < 8 || prefix > 30) continue;
+
+                    int hostBits = 32 - prefix;
+                    int hostCount = (1 << hostBits) - 2;
+                    int mask = prefix == 0 ? 0 : (0xFFFFFFFF << (32 - prefix));
+                    int network = ipv4Int((Inet4Address) inet) & mask;
+                    result.add(new LocalSubnet(network, prefix, nic.getDisplayName(), hostCount));
+                }
+            }
+        } catch (Exception e) {
+            log("NETWORK INTERFACE ERROR: " + e.getMessage());
+        }
+        return result;
+    }
+
+    private static int ipv4Int(Inet4Address address) {
+        byte[] bytes = address.getAddress();
+        return ((bytes[0] & 0xFF) << 24) | ((bytes[1] & 0xFF) << 16)
+                | ((bytes[2] & 0xFF) << 8) | (bytes[3] & 0xFF);
+    }
+
+    private static String intToIp(int value) {
+        return (value >>> 24) + "." + ((value >>> 16) & 0xFF) + "."
+                + ((value >>> 8) & 0xFF) + "." + (value & 0xFF);
+    }
+
+    /** Windows default gateways, read with ipconfig. Empty elsewhere. */
+    private static List<String> detectGateways() {
+        List<String> gateways = new ArrayList<>();
+        if (!isWindows()) return gateways;
+
+        String output = runCommand(4000, "ipconfig");
+        Pattern ipv4 = Pattern.compile("\\b(\\d{1,3}(?:\\.\\d{1,3}){3})\\b");
+        String[] lines = output.split("\\R");
+
+        for (int i = 0; i < lines.length; i++) {
+            if (!lines[i].toLowerCase().contains("default gateway")) continue;
+            boolean foundHere = false;
+            for (int j = i; j < Math.min(lines.length, i + 4); j++) {
+                Matcher matcher = ipv4.matcher(lines[j]);
+                while (matcher.find()) {
+                    String gateway = matcher.group(1);
+                    if (validIpv4(gateway) && !gateways.contains(gateway)) {
+                        gateways.add(gateway);
+                        foundHere = true;
+                    }
+                }
+                if (foundHere && lines[j].trim().isEmpty()) break;
+            }
+        }
+        return gateways;
+    }
+
+    /** Local ARP cache, read with arp -a. Empty when unavailable. */
+    private static Map<String, String> readArpCache() {
+        Map<String, String> entries = new HashMap<>();
+        if (!isWindows()) return entries;
+
+        String output = runCommand(4000, "arp", "-a");
+        Matcher matcher = Pattern.compile(
+                "(?m)^\\s*(\\d{1,3}(?:\\.\\d{1,3}){3})\\s+([0-9a-fA-F]{2}(?:-[0-9a-fA-F]{2}){5})")
+                .matcher(output);
+        while (matcher.find()) {
+            String ip = matcher.group(1);
+            if (usableArpIp(ip)) {
+                entries.put(ip, matcher.group(2).replace('-', ':').toUpperCase());
+            }
+        }
+        return entries;
+    }
+
+    private static boolean validIpv4(String ip) {
+        String[] parts = ip.split("\\.");
+        if (parts.length != 4) return false;
+        try {
+            for (String part : parts) {
+                int value = Integer.parseInt(part);
+                if (value < 0 || value > 255) return false;
+            }
+        } catch (NumberFormatException e) {
+            return false;
+        }
+        return true;
+    }
+
+    private static boolean usableArpIp(String ip) {
+        if (!validIpv4(ip) || ip.equals("255.255.255.255") || ip.endsWith(".255")) return false;
+        int first = Integer.parseInt(ip.split("\\.")[0]);
+        return first < 224 || first > 239; // exclude multicast addresses
+    }
+
+    private static boolean isWindows() {
+        return System.getProperty("os.name", "").toLowerCase().contains("win");
+    }
+
+    private static String runCommand(long timeoutMs, String... command) {
+        try {
+            Process process = new ProcessBuilder(command).redirectErrorStream(true).start();
+            StringBuilder output = new StringBuilder();
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(
+                    process.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = reader.readLine()) != null) output.append(line).append('\n');
+            }
+            if (!process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)) {
+                process.destroyForcibly();
+                return "";
+            }
+            return output.toString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    // ---------------- ACTIVITY LOG ----------------
+
+    private static void log(String message) {
+        String line = "[" + LocalTime.now().format(CLOCK) + "]  " + message;
+        System.out.println(line);
+        SwingUtilities.invokeLater(() -> {
+            if (activityLog != null) {
+                activityLog.append(line + "\n");
+                activityLog.setCaretPosition(activityLog.getDocument().getLength());
+                int maxLines = 250;
+                int lines = activityLog.getLineCount();
+                if (lines > maxLines) {
+                    try {
+                        int end = activityLog.getLineEndOffset(lines - maxLines);
+                        activityLog.getDocument().remove(0, end);
+                    } catch (Exception ignored) { }
+                }
+            }
+        });
+    }
+}

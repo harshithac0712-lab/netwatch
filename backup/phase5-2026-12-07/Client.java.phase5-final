@@ -1,0 +1,466 @@
+package netwatch;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.io.OutputStreamWriter;
+import java.io.PrintWriter;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.NetworkInterface;
+import java.net.Socket;
+import java.net.SocketTimeoutException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Enumeration;
+import java.util.List;
+import java.util.UUID;
+
+/**
+ * NetWatch client.
+ *
+ * TCP is used once to register the device (name, hostname, OS, architecture,
+ * processor count). UDP is then used for two-second heartbeats. Each heartbeat
+ * carries the device ID, a sequence number and a client timestamp. The server
+ * replies with an ACK so the client can measure RTT, jitter and packet loss.
+ */
+public class Client {
+
+    private static final String DEFAULT_HOST = "127.0.0.1";
+    private static final int TCP_PORT = 5000;
+    private static final int UDP_PORT = 5001;
+    private static final int HEARTBEAT_INTERVAL_MS = 2000;
+    private static final int ACK_TIMEOUT_MS = 1500;
+    private static final int REGISTRATION_TIMEOUT_MS = 5000;
+    private static final int RECONNECT_AFTER_FAILURES = 5;
+    private static final int MAX_FIELD_LENGTH = 120;
+    private static final int BANDWIDTH_PAYLOAD_BYTES = 1024;
+    private static final int MAX_BANDWIDTH_BYTES = 2 * 1024 * 1024;
+    private static final int BANDWIDTH_TIMEOUT_MS = 5000;
+
+    private static volatile DatagramSocket udpSocket;
+    private static volatile boolean running = true;
+
+    public static void main(String[] args) {
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            running = false;
+            if (udpSocket != null) udpSocket.close();
+        }, "NetWatch-Client-Shutdown"));
+
+        Config config = Config.parse(args);
+        if (config.help) {
+            printUsage();
+            return;
+        }
+
+        try {
+            InetAddress serverAddress = InetAddress.getByName(config.host);
+
+            int deviceId = register(serverAddress, config.deviceName);
+            System.out.println("DEVICE REGISTERED SUCCESSFULLY!");
+            System.out.println("  Device name : " + config.deviceName);
+            System.out.println("  Hostname    : " + hostname());
+            System.out.println("  OS          : " + operatingSystem());
+            System.out.println("  Architecture: " + System.getProperty("os.arch", "Unknown"));
+            System.out.println("  CPU cores   : " + Runtime.getRuntime().availableProcessors());
+            System.out.println("  Device ID   : " + deviceId);
+            System.out.println("  Server      : " + config.host + ":" + UDP_PORT);
+            System.out.println(config.simulateLoss
+                    ? "  Test mode   : SIMULATED PACKET LOSS ENABLED"
+                    : "  Test mode   : OFF (real monitoring)");
+            System.out.println();
+
+            if (config.bandwidthTest) {
+                runBandwidthTest(serverAddress, config.bandwidthMb);
+                System.out.println();
+            }
+
+            System.out.println("NETWATCH CLIENT MONITORING");
+            System.out.println("==========================");
+
+            udpSocket = new DatagramSocket();
+            udpSocket.setSoTimeout(ACK_TIMEOUT_MS);
+
+            monitor(serverAddress, deviceId, config);
+        } catch (Exception e) {
+            if (running) {
+                System.out.println("Client error: " + e.getMessage());
+            } else {
+                System.out.println("Client stopped.");
+            }
+        }
+    }
+
+    /** Registers this device over TCP and returns the assigned device ID. */
+    private static int register(InetAddress address, String deviceName) throws Exception {
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress(address, TCP_PORT), REGISTRATION_TIMEOUT_MS);
+            socket.setSoTimeout(REGISTRATION_TIMEOUT_MS);
+
+            PrintWriter output = new PrintWriter(
+                    new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8), true);
+            BufferedReader input = new BufferedReader(
+                    new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
+
+            // The server reads exactly these five lines.
+            output.println(safe(deviceName));
+            output.println(safe(hostname()));
+            output.println(safe(operatingSystem()));
+            output.println(safe(System.getProperty("os.arch", "Unknown")));
+            output.println(Runtime.getRuntime().availableProcessors());
+            output.println(safe(macAddress()));
+            output.println(safe(deviceType()));
+
+            String reply = input.readLine();
+            if (reply == null) {
+                throw new IllegalStateException("Server closed the connection before replying");
+            }
+            reply = reply.trim();
+            if (reply.startsWith("ERROR|")) {
+                throw new IllegalStateException(reply.substring(6));
+            }
+            if (reply.startsWith("OK|")) {
+                reply = reply.substring(3);
+            }
+
+            int id = Integer.parseInt(reply);
+            if (id <= 0) throw new IllegalStateException("Invalid device ID received: " + id);
+            return id;
+        }
+    }
+
+    /**
+     * Optional Phase 4 throughput test. Sends a known number of UDP bytes to
+     * the server and prints the server-measured delivered bytes and rate.
+     */
+    private static void runBandwidthTest(InetAddress address, int megabytes) {
+        int totalBytes = Math.min(MAX_BANDWIDTH_BYTES,
+                Math.max(64 * 1024, megabytes * 1024 * 1024));
+        String token = UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+
+        try (DatagramSocket testSocket = new DatagramSocket()) {
+            testSocket.setSoTimeout(BANDWIDTH_TIMEOUT_MS);
+            sendText(testSocket, "BWSTART|" + token + "|" + totalBytes
+                    + "|" + BANDWIDTH_PAYLOAD_BYTES, address);
+
+            byte[] readyBuffer = new byte[128];
+            DatagramPacket readyPacket = new DatagramPacket(readyBuffer, readyBuffer.length);
+            testSocket.receive(readyPacket);
+            String ready = new String(readyPacket.getData(), 0, readyPacket.getLength(),
+                    StandardCharsets.UTF_8).trim();
+            if (!ready.equals("BWREADY|" + token)) {
+                System.out.println("Bandwidth test error: " + ready);
+                return;
+            }
+
+            int sentBytes = 0;
+            int sequence = 0;
+            long start = System.nanoTime();
+
+            while (sentBytes < totalBytes) {
+                int payload = Math.min(BANDWIDTH_PAYLOAD_BYTES, totalBytes - sentBytes);
+                sequence++;
+                byte[] header = ("BWDATA|" + token + "|" + sequence + "|")
+                        .getBytes(StandardCharsets.UTF_8);
+                byte[] data = new byte[header.length + payload];
+                System.arraycopy(header, 0, data, 0, header.length);
+                Arrays.fill(data, header.length, data.length, (byte) 'x');
+                testSocket.send(new DatagramPacket(data, data.length, address, UDP_PORT));
+                sentBytes += payload;
+
+                // Small pacing so the server socket buffer is not flooded.
+                if ((sequence & 31) == 0) Thread.yield();
+            }
+
+            double sendMs = (System.nanoTime() - start) / 1_000_000.0;
+            sendText(testSocket, "BWEND|" + token, address);
+
+            byte[] summaryBuffer = new byte[256];
+            DatagramPacket summaryPacket = new DatagramPacket(summaryBuffer, summaryBuffer.length);
+            testSocket.receive(summaryPacket);
+            String summary = new String(summaryPacket.getData(), 0, summaryPacket.getLength(),
+                    StandardCharsets.UTF_8).trim();
+            String[] parts = summary.split("\\|");
+            if (parts.length != 6 || !"BWSUM".equals(parts[0]) || !token.equals(parts[1])) {
+                System.out.println("Bandwidth test error: unexpected server summary (" + summary + ")");
+                return;
+            }
+
+            int receivedBytes = Integer.parseInt(parts[2]);
+            double serverMs = Double.parseDouble(parts[3]);
+            double mbps = Double.parseDouble(parts[4]);
+            int packets = Integer.parseInt(parts[5]);
+            double loss = sentBytes == 0 ? 0 : (sentBytes - receivedBytes) * 100.0 / sentBytes;
+
+            System.out.println("BANDWIDTH TEST RESULT");
+            System.out.println("=====================");
+            System.out.printf("Sent          : %d bytes in %d UDP packets%n", sentBytes, sequence);
+            System.out.printf("Delivered     : %d bytes in %d packets (server measured)%n",
+                    receivedBytes, packets);
+            System.out.printf("Packet loss   : %.2f%%%n", loss);
+            System.out.printf("Client send   : %.2f ms%n", sendMs);
+            System.out.printf("Server receive: %.2f ms%n", serverMs);
+            System.out.printf("Throughput    : %.2f Mbps%n", mbps);
+        } catch (Exception e) {
+            System.out.println("Bandwidth test error: " + e.getMessage());
+        }
+    }
+
+    private static void sendText(DatagramSocket socket, String text, InetAddress address)
+            throws Exception {
+        byte[] data = text.getBytes(StandardCharsets.UTF_8);
+        socket.send(new DatagramPacket(data, data.length, address, UDP_PORT));
+    }
+
+    /** Sends UDP heartbeats and measures ACK-based RTT, jitter and loss. */
+    private static void monitor(InetAddress address, int deviceId, Config config) throws Exception {
+        int currentId = deviceId;
+        int sequence = 0;
+        int packetsSent = 0;
+        int packetsLost = 0;
+        int consecutiveFailures = 0;
+
+        double previousRtt = -1;
+        double jitterSum = 0;
+        int jitterSamples = 0;
+
+        while (running) {
+            sequence++;
+            packetsSent++;
+
+            // Optional teaching/demo feature. It is OFF unless --simulate-loss is used.
+            if (config.simulateLoss && sequence % config.dropEvery == 0) {
+                packetsLost++;
+                System.out.println("SIMULATED PACKET DROP: heartbeat " + sequence + " was not sent");
+                printStatistics(packetsSent, packetsLost);
+                Thread.sleep(HEARTBEAT_INTERVAL_MS);
+                continue;
+            }
+
+            String message = currentId + "|" + sequence + "|" + System.currentTimeMillis();
+            byte[] data = message.getBytes(StandardCharsets.UTF_8);
+
+            long startTime = System.nanoTime();
+            udpSocket.send(new DatagramPacket(data, data.length, address, UDP_PORT));
+
+            boolean acknowledged = false;
+            try {
+                byte[] buffer = new byte[128];
+                DatagramPacket reply = new DatagramPacket(buffer, buffer.length);
+                udpSocket.receive(reply);
+
+                String ack = new String(reply.getData(), 0, reply.getLength(),
+                        StandardCharsets.UTF_8).trim();
+                if (ack.equals("ACK|" + sequence)) {
+                    double rtt = (System.nanoTime() - startTime) / 1_000_000.0;
+                    acknowledged = true;
+                    consecutiveFailures = 0;
+
+                    if (previousRtt >= 0) {
+                        jitterSum += Math.abs(rtt - previousRtt);
+                        jitterSamples++;
+                    }
+                    previousRtt = rtt;
+
+                    double averageJitter = jitterSamples == 0 ? 0 : jitterSum / jitterSamples;
+                    System.out.printf("Heartbeat %d: ACK received | RTT: %.2f ms | Jitter: %.2f ms%n",
+                            sequence, rtt, averageJitter);
+                } else {
+                    System.out.println("Heartbeat " + sequence
+                            + ": unexpected UDP reply ignored (" + ack + ")");
+                }
+            } catch (SocketTimeoutException e) {
+                // No acknowledgement within the timeout - a real observed packet loss.
+            }
+
+            if (!acknowledged) {
+                packetsLost++;
+                consecutiveFailures++;
+                System.out.println("Heartbeat " + sequence + ": acknowledgement timeout");
+            }
+
+            printStatistics(packetsSent, packetsLost);
+
+            if (consecutiveFailures >= RECONNECT_AFTER_FAILURES) {
+                System.out.println("Server is not answering; attempting TCP re-registration...");
+                try {
+                    currentId = register(address, config.deviceName);
+                    sequence = 0;
+                    previousRtt = -1;
+                    jitterSum = 0;
+                    jitterSamples = 0;
+                    consecutiveFailures = 0;
+                    System.out.println("Re-registered with device ID " + currentId);
+                } catch (Exception ex) {
+                    System.out.println("Re-registration failed: " + ex.getMessage());
+                    consecutiveFailures = 0;
+                }
+            }
+
+            Thread.sleep(HEARTBEAT_INTERVAL_MS);
+        }
+    }
+
+    private static void printStatistics(int packetsSent, int packetsLost) {
+        double loss = packetsSent == 0 ? 0 : packetsLost * 100.0 / packetsSent;
+        System.out.printf("Packets sent: %d | Packets lost: %d | Packet loss: %.2f%%%n%n",
+                packetsSent, packetsLost, loss);
+    }
+
+    /** Best-effort hostname detection. Never invents a value. */
+    private static String hostname() {
+        String detected = "";
+        try {
+            detected = InetAddress.getLocalHost().getHostName();
+        } catch (Exception ignored) {
+            // Fall back to environment variables below.
+        }
+        if (isBlank(detected)) detected = System.getenv("COMPUTERNAME");
+        if (isBlank(detected)) detected = System.getenv("HOSTNAME");
+        return safe(isBlank(detected) ? "Unknown" : detected);
+    }
+
+    private static String operatingSystem() {
+        String name = System.getProperty("os.name", "Unknown").trim();
+        String version = System.getProperty("os.version", "").trim();
+        return safe(version.isEmpty() ? name : name + " " + version);
+    }
+
+    /** Reads a hardware address only from an active, non-virtual adapter with a real IPv4 address. */
+    private static String macAddress() {
+        try {
+            Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
+            while (interfaces != null && interfaces.hasMoreElements()) {
+                NetworkInterface nic = interfaces.nextElement();
+                if (!nic.isUp() || nic.isLoopback() || nic.isVirtual()) continue;
+
+                boolean hasLocalIpv4 = false;
+                Enumeration<InetAddress> addresses = nic.getInetAddresses();
+                while (addresses.hasMoreElements()) {
+                    InetAddress address = addresses.nextElement();
+                    if (address instanceof Inet4Address && !address.isLoopbackAddress()
+                            && !address.isLinkLocalAddress()) {
+                        hasLocalIpv4 = true;
+                    }
+                }
+                if (!hasLocalIpv4) continue;
+
+                byte[] hardware = nic.getHardwareAddress();
+                if (hardware != null && (hardware.length == 6 || hardware.length == 8)) {
+                    return formatMac(hardware);
+                }
+            }
+        } catch (Exception ignored) {
+            // Hardware address may be restricted by the OS or security policy.
+        }
+        return "Unavailable";
+    }
+
+    private static String formatMac(byte[] hardware) {
+        StringBuilder text = new StringBuilder();
+        for (byte value : hardware) {
+            if (text.length() > 0) text.append(':');
+            text.append(String.format("%02X", value & 0xFF));
+        }
+        return text.toString();
+    }
+
+    /** OS-based classification only. Java cannot reliably detect chassis type. */
+    private static String deviceType() {
+        String os = System.getProperty("os.name", "").toLowerCase();
+        if (os.contains("android") || os.contains("ios")) return "Mobile device";
+        return "Computer";
+    }
+
+    private static boolean isBlank(String value) {
+        return value == null || value.trim().isEmpty();
+    }
+
+    /** Keeps registration fields on one line and inside protocol limits. */
+    private static String safe(String value) {
+        if (isBlank(value)) return "Unknown";
+        String cleaned = value.replaceAll("[\\r\\n\\t|]", " ").trim();
+        return cleaned.length() > MAX_FIELD_LENGTH
+                ? cleaned.substring(0, MAX_FIELD_LENGTH) : cleaned;
+    }
+
+    private static void printUsage() {
+        System.out.println("NetWatch client");
+        System.out.println("Usage: java netwatch.Client [--name=<name>] [--host=<address>] [options]");
+        System.out.println();
+        System.out.println("Examples (Eclipse Program arguments):");
+        System.out.println("  Laptop-1");
+        System.out.println("  Laptop-1 192.168.1.10");
+        System.out.println("  --name=Laptop-1 --host=127.0.0.1 --simulate-loss --drop-every=5");
+        System.out.println("  --name=Laptop-1 --bandwidth=1");
+        System.out.println();
+        System.out.println("Options:");
+        System.out.println("  --simulate-loss   Deliberately skip every Nth heartbeat (testing only).");
+        System.out.println("  --drop-every=N    Set N for the simulation (default 5).");
+        System.out.println("  --bandwidth[=MB]  Run one real UDP throughput test (1 MB default, max 2).");
+        System.out.println("  --help            Show this help.");
+    }
+
+    /** Simple command-line parser that also accepts the original positional arguments. */
+    private static final class Config {
+        String deviceName = "Device-" + hostname();
+        String host = DEFAULT_HOST;
+        boolean simulateLoss;
+        int dropEvery = 5;
+        boolean bandwidthTest;
+        int bandwidthMb = 1;
+        boolean help;
+
+        static Config parse(String[] args) {
+            Config config = new Config();
+            List<String> positional = new ArrayList<>();
+
+            for (String arg : args == null ? new String[0] : args) {
+                if (arg == null) continue;
+                if ("--help".equalsIgnoreCase(arg) || "-h".equals(arg)) {
+                    config.help = true;
+                } else if ("--simulate-loss".equalsIgnoreCase(arg)) {
+                    config.simulateLoss = true;
+                } else if ("--bandwidth".equalsIgnoreCase(arg)) {
+                    config.bandwidthTest = true;
+                } else if (arg.startsWith("--bandwidth=")) {
+                    config.bandwidthTest = true;
+                    try {
+                        int mb = Integer.parseInt(arg.substring(12).trim());
+                        config.bandwidthMb = Math.max(1, Math.min(2, mb));
+                    } catch (NumberFormatException ignored) {
+                        config.bandwidthMb = 1;
+                    }
+                } else if (arg.startsWith("--host=")) {
+                    config.host = arg.substring(7).trim();
+                } else if (arg.startsWith("--name=")) {
+                    config.deviceName = arg.substring(7).trim();
+                } else if (arg.startsWith("--drop-every=")) {
+                    try {
+                        int value = Integer.parseInt(arg.substring(13).trim());
+                        config.dropEvery = value > 1 ? value : 5;
+                    } catch (NumberFormatException ignored) {
+                        config.dropEvery = 5;
+                    }
+                } else if (!arg.startsWith("--")) {
+                    positional.add(arg);
+                }
+            }
+
+            // Preserve the original behaviour: first argument = device name,
+            // second argument = server address.
+            if (positional.size() >= 1 && !positional.get(0).trim().isEmpty()) {
+                config.deviceName = positional.get(0).trim();
+            }
+            if (positional.size() >= 2 && !positional.get(1).trim().isEmpty()) {
+                config.host = positional.get(1).trim();
+            }
+            if (isBlank(config.deviceName)) config.deviceName = "Device";
+            if (isBlank(config.host)) config.host = DEFAULT_HOST;
+            return config;
+        }
+    }
+}

@@ -1,0 +1,9 @@
+/**
+ * 
+ */
+/**
+ * 
+ */
+module NetWatch {
+    requires java.desktop;
+}

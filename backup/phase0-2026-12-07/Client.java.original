@@ -1,0 +1,171 @@
+package netwatch;
+
+import java.io.*;
+import java.net.*;
+
+public class Client {
+
+    private static final boolean SIMULATION_MODE = true;
+    private static final int DROP_EVERY = 5;
+
+    public static void main(String[] args) {
+
+        // Each running instance can have a different name
+        String deviceName = args.length > 0
+                ? args[0]
+                : "Device-2 ";
+
+        String serverAddress = "localhost";
+
+        int tcpPort = 5000;
+        int udpPort = 5001;
+
+        try {
+
+            // STEP 1: REGISTER DEVICE USING TCP
+
+            Socket socket = new Socket(serverAddress, tcpPort);
+
+            PrintWriter output = new PrintWriter(
+                    socket.getOutputStream(), true);
+
+            BufferedReader input = new BufferedReader(
+                    new InputStreamReader(socket.getInputStream()));
+
+            output.println(deviceName);
+
+            int deviceId = Integer.parseInt(input.readLine());
+
+            System.out.println("DEVICE REGISTERED SUCCESSFULLY!");
+            System.out.println("Device Name: " + deviceName);
+            System.out.println("Device ID: " + deviceId);
+
+            socket.close();
+
+            // STEP 2: START UDP MONITORING
+
+            DatagramSocket udpSocket = new DatagramSocket();
+
+            InetAddress address =
+                    InetAddress.getByName(serverAddress);
+
+            udpSocket.setSoTimeout(1800);
+
+            int sequenceNumber = 0;
+            int packetsSent = 0;
+            int packetsLost = 0;
+
+            double previousLatency = -1;
+            double jitter = 0;
+
+            System.out.println("\nNETWATCH CLIENT MONITORING");
+            System.out.println("==========================");
+            System.out.println("Device: " + deviceName);
+
+            System.out.println(SIMULATION_MODE
+                    ? "ANOMALY SIMULATION MODE: ON"
+                    : "NORMAL MONITORING MODE: ON");
+
+            while (true) {
+
+                sequenceNumber++;
+                packetsSent++;
+
+                // SIMULATE PACKET LOSS
+
+                if (SIMULATION_MODE
+                        && sequenceNumber % DROP_EVERY == 0) {
+
+                    packetsLost++;
+
+                    System.out.println(
+                            "SIMULATED PACKET DROP: "
+                                    + sequenceNumber);
+
+                    showStatistics(packetsSent, packetsLost);
+
+                    Thread.sleep(2000);
+                    continue;
+                }
+
+                String message = deviceId + "|"
+                        + sequenceNumber + "|"
+                        + System.currentTimeMillis();
+
+                byte[] data = message.getBytes();
+
+                DatagramPacket packet = new DatagramPacket(
+                        data, data.length, address, udpPort);
+
+                long startTime = System.nanoTime();
+
+                udpSocket.send(packet);
+
+                System.out.println(
+                        "Heartbeat sent: " + sequenceNumber);
+
+                try {
+
+                    byte[] buffer = new byte[1024];
+
+                    DatagramPacket response =
+                            new DatagramPacket(buffer, buffer.length);
+
+                    udpSocket.receive(response);
+
+                    long endTime = System.nanoTime();
+
+                    double latency =
+                            (endTime - startTime) / 1_000_000.0;
+
+                    if (previousLatency >= 0) {
+
+                        jitter += Math.abs(
+                                latency - previousLatency);
+                    }
+
+                    previousLatency = latency;
+
+                    double averageJitter =
+                            sequenceNumber > 1
+                                    ? jitter / (sequenceNumber - 1)
+                                    : 0;
+
+                    System.out.printf(
+                            "ACK received | RTT: %.2f ms | "
+                                    + "Jitter: %.2f ms%n",
+                            latency, averageJitter);
+
+                } catch (SocketTimeoutException e) {
+
+                    packetsLost++;
+
+                    System.out.println(
+                            "Acknowledgement timeout!");
+                }
+
+                showStatistics(packetsSent, packetsLost);
+
+                Thread.sleep(2000);
+            }
+
+        } catch (Exception e) {
+
+            System.out.println(
+                    "Client error: " + e.getMessage());
+        }
+    }
+
+    private static void showStatistics(
+            int packetsSent, int packetsLost) {
+
+        double packetLoss =
+                (packetsLost * 100.0) / packetsSent;
+
+        System.out.printf(
+                "Packets sent: %d | "
+                        + "Packets lost: %d | "
+                        + "Packet loss: %.2f%%%n%n",
+                packetsSent, packetsLost, packetLoss);
+    }
+}

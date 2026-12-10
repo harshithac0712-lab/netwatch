@@ -1,0 +1,27 @@
+# NetWatch optional configuration - copy this file to netwatch-db.properties
+# and remove the leading "# " from the lines you need.
+#
+# Precedence: command-line arguments > environment variables > this file > defaults.
+
+# ---- listeners and client reports (Phase 7) ----
+# tcp.port=5000
+# udp.port=5001
+# report.inbox=C:/NetWatchReports/inbox
+
+# ---- optional MySQL persistence (existing server features) ----
+# Required to enable persistence. Only jdbc:mysql:// URLs are accepted.
+# db.url=jdbc:mysql://127.0.0.1:3306/netwatch?useSSL=false
+
+# Database account. The account needs CREATE/ALTER/INSERT/UPDATE/SELECT on the
+# netwatch schema; it does not need global administrator rights once the
+# database and tables exist. Never commit a real password to this file.
+# db.user=netwatch
+# db.password=change-me
+
+# Automatic snapshot cadence in minutes: 30 by default, 0 disables.
+# The first snapshot runs one interval after startup.
+# report.interval.minutes=30
+
+# Optional folder for scheduled/manual CSV and PDF snapshots. Point this at a
+# synced or shared folder if you want simple report delivery.
+# report.dir=C:/NetWatchReports
